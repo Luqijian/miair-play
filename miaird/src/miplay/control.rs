@@ -205,13 +205,24 @@ impl LegacyReceiverSession {
             Command::SetMediaInfo => self.set_media_info(frame),
             Command::Pause => {
                 // P9/S1-03：暂停落到音频（停送帧 + AP2 立即静音），不再只回 ACK。
-                self.output_ctl.pause();
-                log::info!("MiPlay Pause → 输出暂停");
+                // 真机发现：MIUI 投送建立时会在首帧媒体之前发一次 Pause 且之后
+                // 不发 Resume——若不门控会导致「手机在播、音箱无声」。媒体未开始
+                // 时只回 ACK 不落暂停。
+                if self.media_started {
+                    self.output_ctl.pause();
+                    log::info!("MiPlay Pause → 输出暂停");
+                } else {
+                    log::info!("MiPlay Pause（媒体未开始，忽略）");
+                }
                 self.ack(Command::PauseAck, frame.sequence, b"")
             }
             Command::Resume => {
-                self.output_ctl.resume();
-                log::info!("MiPlay Resume → 输出恢复");
+                if self.media_started {
+                    self.output_ctl.resume();
+                    log::info!("MiPlay Resume → 输出恢复");
+                } else {
+                    log::info!("MiPlay Resume（媒体未开始，忽略）");
+                }
                 self.ack(Command::ResumeAck, frame.sequence, b"")
             }
             Command::Close => {
