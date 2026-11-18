@@ -493,6 +493,7 @@ impl FfmpegDecoder {
                             }
                         }
                         // 「停止捕获」只影响落盘，音频转发不受影响
+                        crate::web::note_pcm_activity();
                         if crate::web::capture_enabled() && wav.write_all(chunk).is_ok() {
                             data_bytes = data_bytes.saturating_add(n as u32);
                         }

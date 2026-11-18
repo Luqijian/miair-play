@@ -352,6 +352,14 @@ pub fn report_peak(peak: i32) {
     }
 }
 
+/// 每次 PCM 块到达都刷新（media.rs 媒体循环调用），供 /api/health 的
+/// lastPcmSecondsAgo 反映「最近一次 PCM 活动」而不是「会话开始时间」。
+pub fn note_pcm_activity() {
+    if let Some(app) = state() {
+        *app.media_since.lock().unwrap() = Some(Instant::now());
+    }
+}
+
 /// 包裹 env_logger：每条日志同时进入 WebUI 的环形缓冲。
 pub struct WebLogger<T: log::Log>(pub T);
 
