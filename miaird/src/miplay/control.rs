@@ -812,7 +812,7 @@ mod tests {
     // S1-02：未知/未实现命令容错 + Open 前置放行。
     fn authenticated_session() -> LegacyReceiverSession {
         let challenge = b"123456789012".to_vec();
-        let mut session = LegacyReceiverSession::new(challenge.clone(), 0, None, None, "5A50D40F".into(), "2".into(), "Android TV".into())
+        let mut session = LegacyReceiverSession::new(challenge.clone(), 0, None, None, "5A50D40F".into(), "2".into(), "Android TV".into(), crate::audio::OutputCtl::new().0)
             .expect("session");
         session.start().expect("start");
         let ack = CommandFrame {

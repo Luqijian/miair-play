@@ -1211,6 +1211,7 @@ pub async fn run_ap2_output(
         }
         }
     }
+    }
     if !pending.is_empty() {
         let mut tail = [0u8; BYTES_PER_FRAME];
         tail[..pending.len().min(BYTES_PER_FRAME)].copy_from_slice(&pending[..pending.len().min(BYTES_PER_FRAME)]);

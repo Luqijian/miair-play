@@ -119,7 +119,15 @@ impl MediaFrameBuffer {
                         }
                         (total, ch)
                     }
-                    None => break,
+                    None => {
+                        // 两种口径都判不出：若三种长度字节全零则肯定非法
+                        // （保持旧严格报错语义，单测依赖）；否则等更多数据再探。
+                        if self.buffer[1] == 0 && self.buffer[2] == 0 && self.buffer[3] == 0 {
+                            self.buffer.clear();
+                            return Err("media payload length exceeds safety limit".into());
+                        }
+                        break;
+                    }
                 }
             };
             if self.buffer.len() < frame_length {
