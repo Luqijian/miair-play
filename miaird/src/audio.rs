@@ -656,7 +656,7 @@ pub async fn run_classic_output(
     // 本体——长会话（~18 分钟）即死锁，必须边产边读；②「每秒 played」是 INFO 噪声，
     // 会耗光转发行数额度，单独计数只转发其余行（含 DAAP/ART 验收日志）。
     let stderr_task = tokio::spawn({
-        let mut stderr = child.stderr.take();
+        let stderr = child.stderr.take();
         async move {
             let Some(mut err) = stderr else { return };
             use tokio::io::AsyncBufReadExt;

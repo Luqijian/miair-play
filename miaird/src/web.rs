@@ -691,7 +691,7 @@ async fn artwork_image() -> Response {
 ///
 /// 手机 App 不带 `mCoverUrl` 时（实测小米音乐 `mCoverUrl`/`mArt` 都是空串），
 /// 可用它补一张封面；也用于联调验证「取回 → WebUI 显示 → 转发接收端」整条链路。
-async fn set_artwork(Json(body): Json<Value>) -> Json<Value> {
+async fn set_artwork(Json(body): Json<Value>) -> axum::response::Response {
     let url = body
         .get("url")
         .and_then(|v| v.as_str())
@@ -701,11 +701,11 @@ async fn set_artwork(Json(body): Json<Value>) -> Json<Value> {
     if url.is_empty() {
         // 空 URL 语义为「清除手动封面」，回到占位图 / 等手机真实数据。
         crate::artwork::clear();
-        return Json(json!({"ok": true, "cleared": true}));
+        return Json(json!({"ok": true, "cleared": true})).into_response();
     }
     match crate::artwork::fetch_now(&url).await {
-        Ok(size) => Json(json!({"ok": true, "url": url, "bytes": size})),
-        Err(e) => Json(json!({"ok": false, "url": url, "error": e})),
+        Ok(size) => Json(json!({"ok": true, "url": url, "bytes": size})).into_response(),
+        Err(e) => (axum::http::StatusCode::BAD_REQUEST, Json(json!({"ok": false, "url": url, "error": e}))).into_response(),
     }
 }
 
@@ -841,7 +841,7 @@ async fn put_settings(
     let mut next = json!({});
     let mut restart_required = false;
 
-    let mut take_string = |key: &str| -> Option<String> {
+    let take_string = |key: &str| -> Option<String> {
         body.get(key)
             .and_then(|v| v.as_str())
             .map(|v| v.trim().to_string())
