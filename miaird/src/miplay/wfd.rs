@@ -28,6 +28,8 @@ pub struct WfdConfig {
     pub ap2_target: Option<String>,
     /// 本端虚拟音箱名（透传给接收端，同时供日志/事件区分实例）。
     pub speaker_name: String,
+    /// P9/S1-03：每会话输出控制（暂停/恢复/音量/停止）。
+    pub output_ctl: tokio::sync::watch::Receiver<crate::audio::OutputCtrl>,
 }
 
 async fn connect_bound(local: Ipv4Addr, peer: SocketAddr) -> Result<(TcpStream, u16), String> {
@@ -175,7 +177,7 @@ pub async fn run_wfd(cfg: WfdConfig, media_signal: mpsc::UnboundedSender<()>) ->
         });
 
         let decoder_start =
-            FfmpegDecoder::start(&cfg.ffmpeg, cfg.ts_probe, cfg.ap2_target.as_deref(), &cfg.speaker_name).await;
+            FfmpegDecoder::start(&cfg.ffmpeg, cfg.ts_probe, cfg.ap2_target.as_deref(), &cfg.speaker_name, cfg.output_ctl.clone()).await;
         let mut decoder = match decoder_start {
             Ok(d) => d,
             Err(e) => {

@@ -63,6 +63,8 @@ pub struct LegacyReceiverSession {
     /// WFD 任务在 OPEN 时取快照；SetMirrorKey 可能晚于/重试于 OPEN，故共享。
     pub mirror_key: Arc<Mutex<MirrorKeyState>>,
     pub last_open_request: Option<OpenDeviceRequest>,
+    /// P9/S1-03+S1-04：每实例输出控制（音量/暂停/恢复/停止），tcp.rs 创建传入。
+    pub output_ctl: crate::audio::OutputCtl,
 }
 
 impl LegacyReceiverSession {
@@ -75,6 +77,7 @@ impl LegacyReceiverSession {
         device_id: String,
         device_type: String,
         model: String,
+        output_ctl: crate::audio::OutputCtl,
     ) -> Result<Self, ProtocolError> {
         if !(12..=17).contains(&challenge.len()) || !challenge.iter().all(|b| b.is_ascii_digit()) {
             return Err(ProtocolError("legacy challenge must be 12 to 17 ASCII digits".into()));
@@ -98,6 +101,7 @@ impl LegacyReceiverSession {
             model,
             mirror_key: Arc::new(Mutex::new(MirrorKeyState::default())),
             last_open_request: None,
+            output_ctl,
         })
     }
 
@@ -199,10 +203,22 @@ impl LegacyReceiverSession {
             Command::SetPlaySource => self.set_play_source(frame),
             Command::Open => self.open(frame),
             Command::SetMediaInfo => self.set_media_info(frame),
-            Command::Pause => self.ack(Command::PauseAck, frame.sequence, b""),
-            Command::Resume => self.ack(Command::ResumeAck, frame.sequence, b""),
+            Command::Pause => {
+                // P9/S1-03：暂停落到音频（停送帧 + AP2 立即静音），不再只回 ACK。
+                self.output_ctl.pause();
+                log::info!("MiPlay Pause → 输出暂停");
+                self.ack(Command::PauseAck, frame.sequence, b"")
+            }
+            Command::Resume => {
+                self.output_ctl.resume();
+                log::info!("MiPlay Resume → 输出恢复");
+                self.ack(Command::ResumeAck, frame.sequence, b"")
+            }
             Command::Close => {
+                // P9/S1-03：通知输出任务收尾（停止送帧/退出 raop_play），再停控制会话。
+                self.output_ctl.stop();
                 self.phase = ControlPhase::Stopped;
+                log::info!("MiPlay Close → 输出收尾");
                 ControlResult::ok(vec![], "source closed the session")
             }
             Command::SetMirrorKey => self.set_mirror_key(frame),
@@ -274,7 +290,15 @@ impl LegacyReceiverSession {
             return ControlResult::stop("source version is not ASCII");
         };
         self.source_version = Some(text.to_string());
-        match encode_command(Command::SourceVersionAck, frame.sequence, b"2.1.5091615\0") {
+        // P9/S2-05：ACK 版本可配（默认仍是真机实测 2.1.5091615；不同固件年代
+        // 音箱可能校验版本区间，可 MIAIR_SOURCE_VERSION 覆盖）。
+        let ack_version = std::env::var("MIAIR_SOURCE_VERSION")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "2.1.5091615".into());
+        let mut ack = ack_version.into_bytes();
+        ack.push(0);
+        match encode_command(Command::SourceVersionAck, frame.sequence, &ack) {
             Ok(w) => ControlResult::ok(vec![w], "source version acknowledged"),
             Err(e) => ControlResult::stop(&e.to_string()),
         }
@@ -417,8 +441,8 @@ impl LegacyReceiverSession {
             return ControlResult::stop("volume out of range");
         }
         self.volume = volume;
-        // 同步到 AP2 发送端（SET_PARAMETER volume），让手机音量键真正控制音箱音量。
-        crate::audio::set_requested_volume(volume);
+        // 同步到本实例输出任务（SET_PARAMETER volume），手机音量键控制对应音箱。
+        self.output_ctl.set_volume(volume);
         log::info!("MiPlay SetVolume: {volume}%");
         self.ack(Command::SetVolumeAck, frame.sequence, b"")
     }

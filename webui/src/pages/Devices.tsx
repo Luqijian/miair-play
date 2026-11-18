@@ -145,6 +145,11 @@ export default function Devices() {
                     <option value="ap2">AP2 兼容 (experimental)</option>
                     <option value="classic">Classic RAOP</option>
                   </select>
+                  {device.modePref === "classic" && (
+                    <span className="w-full pl-11 text-xs text-amber-600 dark:text-amber-400">
+                      classic 目标暂不支持手机音量同步（音量请在接收端调节）
+                    </span>
+                  )}
                   <label className="flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
                     <input
                       type="checkbox"

@@ -36,33 +36,92 @@ static FULL_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 
 type MediaResult<T> = Result<T, String>;
 
-/// RTSP 交错帧拆包；长度是 u16 BE（CastFabric 曾误用 24 位，channel=1 会错位）。
+/// RTSP 交错帧拆包。真机实测为 `$`+channel+u16BE（CastFabric 曾误用 24 位）。
+/// P9/S2-03：新增首帧双格式探测——若 u16 解读失败而 `$`+24bitBE 长度能对上
+/// 下一帧头，则切换 24bit 模式（报告 04 §6.8 口径），此后锁定不再反复猜。
 #[derive(Debug, Default)]
 pub struct MediaFrameBuffer {
     buffer: Vec<u8>,
     maximum: usize,
+    /// None=未定（首帧探测）；Some(true)=u16+channel（真机口径）；Some(false)=24bit。
+    format_u16: Option<bool>,
 }
 
 impl MediaFrameBuffer {
     pub fn new() -> Self {
-        Self { buffer: Vec::new(), maximum: MAX_MEDIA_PAYLOAD }
+        Self { buffer: Vec::new(), maximum: MAX_MEDIA_PAYLOAD, format_u16: None }
+    }
+
+    /// 对当前头部猜测一种格式，返回 (frame_total_len, channel)。两种格式头部都是
+    /// 4B：u16 口径=`$`+channel+u16BE(len)；24bit 口径=`$`+u24BE(len)。
+    /// 只有当完整帧可用且下一字节是 `$`（或缓冲耗尽）时才算确认，避免误判。
+    fn probe(&self) -> Option<(usize, u8, bool)> {
+        let buf = &self.buffer;
+        if buf.len() < MEDIA_HEADER_SIZE || buf[0] != MEDIA_MAGIC {
+            return None;
+        }
+        // 候选 A：channel+u16（真机口径，优先）。
+        let len16 = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+        let total16 = MEDIA_HEADER_SIZE + len16;
+        if len16 > 0 && len16 <= self.maximum {
+            let confirmed = buf.len() == total16
+                || (buf.len() > total16 && buf[total16] == MEDIA_MAGIC);
+            if confirmed {
+                return Some((total16, buf[1], true));
+            }
+        }
+        // 候选 B：24bit 长度（报告口径）。
+        let len24 = ((buf[1] as usize) << 16) | ((buf[2] as usize) << 8) | buf[3] as usize;
+        let total24 = MEDIA_HEADER_SIZE + len24;
+        if len24 > 0 && len24 <= self.maximum {
+            let confirmed = buf.len() == total24
+                || (buf.len() > total24 && buf[total24] == MEDIA_MAGIC);
+            if confirmed {
+                return Some((total24, 0, false));
+            }
+        }
+        None
     }
 
     pub fn feed(&mut self, data: &[u8]) -> MediaResult<Vec<Vec<u8>>> {
         self.buffer.extend_from_slice(data);
         let mut frames = Vec::new();
-        while self.buffer.len() >= MEDIA_HEADER_SIZE {
+        loop {
+            if self.buffer.len() < MEDIA_HEADER_SIZE {
+                break;
+            }
             if self.buffer[0] != MEDIA_MAGIC {
                 self.buffer.clear();
                 return Err("invalid media-frame magic".into());
             }
-            let channel = self.buffer[1];
-            let length = u16::from_be_bytes([self.buffer[2], self.buffer[3]]) as usize;
-            if length == 0 || length > self.maximum {
-                self.buffer.clear();
-                return Err("media payload length exceeds safety limit".into());
-            }
-            let frame_length = MEDIA_HEADER_SIZE + length;
+            // 已锁定格式：按锁定口径拆（与旧行为完全一致）。
+            let (frame_length, channel) = if let Some(use16) = self.format_u16 {
+                let (length, ch) = if use16 {
+                    (u16::from_be_bytes([self.buffer[2], self.buffer[3]]) as usize, self.buffer[1])
+                } else {
+                    let l = ((self.buffer[1] as usize) << 16)
+                        | ((self.buffer[2] as usize) << 8)
+                        | self.buffer[3] as usize;
+                    (l, 0u8)
+                };
+                if length == 0 || length > self.maximum {
+                    self.buffer.clear();
+                    return Err("media payload length exceeds safety limit".into());
+                }
+                (MEDIA_HEADER_SIZE + length, ch)
+            } else {
+                // 未定：先探测；探测不出来则等更多数据。
+                match self.probe() {
+                    Some((total, ch, use16)) => {
+                        self.format_u16 = Some(use16);
+                        if !use16 {
+                            log::info!("媒体分帧检测为 24-bit 长度格式（非真机 u16 口径）");
+                        }
+                        (total, ch)
+                    }
+                    None => break,
+                }
+            };
             if self.buffer.len() < frame_length {
                 break;
             }
@@ -372,6 +431,7 @@ impl FfmpegDecoder {
         ts_probe: bool,
         ap2_target: Option<&str>,
         speaker_name: &str,
+        output_ctl: tokio::sync::watch::Receiver<crate::audio::OutputCtrl>,
     ) -> MediaResult<Self> {
         let mut child = Command::new(ffmpeg)
             .args([
@@ -418,31 +478,35 @@ impl FfmpegDecoder {
             if let Some(rest) = target.strip_prefix("auto://") {
                 let auto_target = rest.to_string();
                 let log_target = auto_target.clone();
+                let ctl = output_ctl.clone();
                 ap2_task = Some(tokio::spawn(async move {
-                    if let Err(e) = crate::audio::run_auto_output(&auto_target, &task_name, rx).await {
+                    if let Err(e) = crate::audio::run_auto_output(&auto_target, &task_name, rx, ctl).await {
                         log::warn!("自动协议输出结束: {e}");
                     }
                 }));
                 log::info!("MiPlay 自动协议输出（先实测）→ {log_target}");
             } else if let Some(rest) = target.strip_prefix("classic://") {
                 let classic_target = rest.to_string();
+                let ctl = output_ctl.clone();
                 ap2_task = Some(tokio::spawn(async move {
-                    if let Err(e) = crate::audio::run_classic_output(&classic_target, rx, false).await {
+                    if let Err(e) = crate::audio::run_classic_output(&classic_target, rx, false, ctl).await {
                         log::warn!("classic RAOP 输出结束: {e}");
                     }
                 }));
                 log::info!("MiPlay classic RAOP 输出已启动 → {rest}");
             } else if let Some(rest) = target.strip_prefix("ap2://") {
                 let ap2_target = rest.to_string();
+                let ctl = output_ctl.clone();
                 ap2_task = Some(tokio::spawn(async move {
-                    if let Err(e) = crate::audio::run_ap2_output(&ap2_target, &task_name, rx).await {
+                    if let Err(e) = crate::audio::run_ap2_output(&ap2_target, &task_name, rx, ctl).await {
                         log::warn!("AP2 纯 Rust 输出结束: {e}");
                     }
                 }));
                 log::info!("MiPlay AP2 音频输出(纯 Rust)已启动 → {rest}");
             } else {
+                let ctl = output_ctl.clone();
                 ap2_task = Some(tokio::spawn(async move {
-                    if let Err(e) = crate::audio::run_ap2_output(&task_target, &task_name, rx).await {
+                    if let Err(e) = crate::audio::run_ap2_output(&task_target, &task_name, rx, ctl).await {
                         log::warn!("AP2 纯 Rust 输出结束: {e}");
                     }
                 }));

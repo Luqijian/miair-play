@@ -149,6 +149,7 @@ async fn handle_control(
         .gen_range(100_000_000_000_000u64..1_000_000_000_000_000u64)
         .to_string()
         .into_bytes();
+    let (output_ctl, output_ctl_rx) = crate::audio::OutputCtl::new();
     let mut session = LegacyReceiverSession::new(
         challenge,
         0,
@@ -164,6 +165,7 @@ async fn handle_control(
             .unwrap_or_else(|| "2".into())
             .into(),
         "Android TV".into(),
+        output_ctl,
     )?;
 
     let (mut rd, mut wr) = tokio::io::split(stream);
@@ -299,6 +301,8 @@ async fn handle_control(
                                     ts_probe: std::env::var("MIAIR_TS_PROBE").as_deref() == Ok("1"),
                                     ap2_target: ap2_target.clone(),
                                     speaker_name: identity.display_name.clone(),
+                                    // P9：每会话输出控制（暂停/恢复/音量/停止）。
+                                    output_ctl: output_ctl_rx.clone(),
                                 };
                                 let tx = media_tx.clone();
                                 let handle = tokio::spawn(async move {

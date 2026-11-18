@@ -18,7 +18,7 @@
 //! - 重采样 48k→44.1k 在进程内用线性插值完成，不再依赖外部 ffmpeg/Python。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes::cipher::{BlockEncrypt, KeyInit};
@@ -27,6 +27,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use rand::RngCore;
 use sha2::{Digest, Sha512};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::mpsc;
 
@@ -55,22 +56,61 @@ pub const SAMPLES_PER_FRAME: u32 = 1024;
 pub const SAMPLE_RATE: u32 = 44_100;
 pub const BYTES_PER_FRAME: usize = (SAMPLES_PER_FRAME as usize) * 4;
 
-/// 手机侧音量（0–100）。-1 表示尚未收到 `SetVolume`，此时不覆盖接收端原有音量。
-static REQUESTED_VOLUME: AtomicI32 = AtomicI32::new(-1);
-
-/// 控制层收到手机音量后写入；AP2 发送任务据此下发 `SET_PARAMETER volume`。
-pub fn set_requested_volume(percent: u32) {
-    REQUESTED_VOLUME.store(percent.min(100) as i32, Ordering::Relaxed);
+/// P9/S1-03+S1-04：每实例输出控制（音量/暂停/恢复/停止）。
+///
+/// 控制层（control.rs）持 `OutputCtl` 写入；输出任务（run_ap2/classic_output）
+/// 持 `watch::Receiver<OutputCtrl>` 观察。用 epoch 计数避免同值命令被
+/// watch 去重（连续两次 Pause 也能各触发一次）。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutputCtrl {
+    pub epoch: u64,
+    /// 手机音量 0–100；None = 尚未收到（不覆盖接收端原音量）。
+    pub volume: Option<u32>,
+    pub paused: bool,
+    /// Close 命令：输出任务应尽快收尾退出。
+    pub stop: bool,
 }
 
-fn requested_volume() -> Option<u32> {
-    let value = REQUESTED_VOLUME.load(Ordering::Relaxed);
-    if value >= 0 {
-        Some(value as u32)
-    } else {
-        None
+#[derive(Clone)]
+pub struct OutputCtl {
+    tx: watch::Sender<OutputCtrl>,
+}
+
+static OUTPUT_CTL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+impl OutputCtl {
+    pub fn new() -> (Self, watch::Receiver<OutputCtrl>) {
+        let (tx, rx) = watch::channel(OutputCtrl::default());
+        (Self { tx }, rx)
+    }
+
+    fn apply(&self, f: impl FnOnce(&mut OutputCtrl)) {
+        let mut state = self.tx.borrow().clone();
+        state.epoch = OUTPUT_CTL_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+        f(&mut state);
+        let _ = self.tx.send(state);
+    }
+
+    pub fn set_volume(&self, percent: u32) {
+        let percent = percent.min(100);
+        self.apply(|s| s.volume = Some(percent));
+    }
+
+    pub fn pause(&self) {
+        self.apply(|s| s.paused = true);
+    }
+
+    pub fn resume(&self) {
+        self.apply(|s| s.paused = false);
+    }
+
+    pub fn stop(&self) {
+        self.apply(|s| s.stop = true);
     }
 }
+
+/// 手机侧音量（0–100）。-1 表示尚未收到 `SetVolume`，此时不覆盖接收端原有音量。
+/// P9/S1-04 起改为每实例 `OutputCtl`，进程级全局量已删除（多实例互不覆盖）。
 const SSRC: u32 = 0x4D41_5031; // "MAP1"
 const PACE_LEAD_SECONDS: f64 = 0.05;
 const PACE_STALE_THRESHOLD: f64 = 0.5;
@@ -603,6 +643,7 @@ pub async fn run_classic_output(
     target: &str,
     mut pcm_rx: mpsc::Receiver<Vec<u8>>,
     encrypt: bool,
+    mut ctl: watch::Receiver<OutputCtrl>,
 ) -> Result<(), String> {
     let (host, port) = match target.rsplit_once(':') {
         Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(5000)),
@@ -708,11 +749,29 @@ pub async fn run_classic_output(
     // interval 的 deadline 跨迭代累计，音频一有空隙 tick 即就绪。
     let mut meta_tick = tokio::time::interval(Duration::from_millis(500));
     meta_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // P9/S1-03：暂停=停送 PCM（管道保持，raop_play 播完缓冲即静音）；恢复=继续送。
+    let mut paused = false;
     loop {
         tokio::select! {
             biased;
+            _ = ctl.changed() => {
+                let state = ctl.borrow().clone();
+                if state.stop {
+                    log::info!("classic 输出收到 Close：收尾退出");
+                    break;
+                }
+                if state.paused != paused {
+                    paused = state.paused;
+                    log::info!("classic RAOP {}（停送 PCM，会话保持）", if paused { "暂停" } else { "恢复" });
+                }
+                // classic/raop_play 固定 -v 80，暂不支持手机音量同步（S1-05 D2b）。
+            }
             chunk = pcm_rx.recv() => {
                 let Some(chunk) = chunk else { break };
+                if paused {
+                    // 暂停期间丢弃新 PCM，保持队列干净；恢复后自然从新数据继续。
+                    continue;
+                }
                 let pcm = resampler.feed(&chunk);
                 if pcm.is_empty() {
                     continue;
@@ -978,13 +1037,14 @@ pub async fn run_auto_output(
     target: &str,
     device_name: &str,
     pcm_rx: mpsc::Receiver<Vec<u8>>,
+    ctl: watch::Receiver<OutputCtrl>,
 ) -> Result<(), String> {
     let (host, port) = split_host_port(target);
     let (mode, _report, encrypt) = decide_protocol(&host, port).await;
     if mode == "ap2" {
-        run_ap2_output(target, device_name, pcm_rx).await
+        run_ap2_output(target, device_name, pcm_rx, ctl).await
     } else {
-        run_classic_output(target, pcm_rx, encrypt).await
+        run_classic_output(target, pcm_rx, encrypt, ctl).await
     }
 }
 
@@ -994,6 +1054,7 @@ pub async fn run_ap2_output(
     target: &str,
     device_name: &str,
     mut pcm_rx: mpsc::Receiver<Vec<u8>>,
+    mut ctl: watch::Receiver<OutputCtrl>,
 ) -> Result<(), String> {
     let (host, port) = match target.rsplit_once(':') {
         Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(5000)),
@@ -1012,13 +1073,50 @@ pub async fn run_ap2_output(
     let mut sent_artwork = 0u64;
     let mut sent_meta: Option<(String, String, String, u64)> = None;
     let mut last_meta_check = Instant::now() - Duration::from_secs(10);
+    // P9/S1-03：暂停 = 立即静音（volume 0 → -144dB）+ 停送帧 + 清积压；
+    // 恢复 = 重发原音量 + 继续送帧（滞后快进逻辑自动重锚时间戳，不破音）。
+    let mut paused = false;
+    let mut ctl_volume: Option<u32> = None;
     if let Some(art) = crate::artwork::snapshot() {
         if sender.send_artwork(&art.mime, &art.bytes).await.is_ok() {
             sent_artwork = art.version;
             log::info!("AP2 首个封面已推送 ({}KB)", art.bytes.len() / 1024);
         }
     }
-    while let Some(first) = pcm_rx.recv().await {
+    loop {
+        tokio::select! {
+            biased;
+            _ = ctl.changed() => {
+                let state = ctl.borrow().clone();
+                if state.stop {
+                    log::info!("AP2 输出收到 Close：收尾退出");
+                    break;
+                }
+                if let Some(v) = state.volume {
+                    ctl_volume = Some(v);
+                }
+                if state.paused != paused {
+                    paused = state.paused;
+                    if paused {
+                        pending.clear();
+                        if sender.set_volume(0).await.is_ok() {
+                            applied_volume = Some(0);
+                            log::info!("AP2 暂停：接收端立即静音 + 停送帧");
+                        } else {
+                            log::warn!("AP2 暂停静音下发失败（仍停送帧）");
+                        }
+                    } else {
+                        // 恢复：置空让下方每帧同步逻辑重发手机音量。
+                        applied_volume = None;
+                        log::info!("AP2 恢复：重锚音量并继续送帧");
+                    }
+                }
+            }
+            first = pcm_rx.recv() => {
+                let Some(first) = first else { break };
+                if paused {
+                    continue;
+                }
         // 排空本轮队列里所有块，避免积压在 channel 中慢慢消化。
         let mut batch = first;
         while let Ok(extra) = pcm_rx.try_recv() {
@@ -1094,7 +1192,8 @@ pub async fn run_ap2_output(
                 }
             }
             // 手机调音量后同步到接收端；未收到 SetVolume 前不动接收端原有音量。
-            if let Some(percent) = requested_volume() {
+            // P9/S1-04：音量来自每实例 OutputCtl（原全局量已删）。
+            if let Some(percent) = ctl_volume {
                 if applied_volume != Some(percent) {
                     match sender.set_volume(percent).await {
                         Ok(()) => {
@@ -1109,6 +1208,7 @@ pub async fn run_ap2_output(
                     }
                 }
             }
+        }
         }
     }
     if !pending.is_empty() {
