@@ -1,0 +1,252 @@
+//! classic AirPlay 1 / RAOP 输出（`raop_play` 子进程管理）。
+//!
+//! P10 结构重构：内容自原 `audio.rs` 原样搬移，行为不变。
+
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{mpsc, watch};
+
+use super::{OutputCtrl, Resampler};
+
+/// classic AirPlay 1 / RAOP 输出：48k PCM 重采样到 44.1k 后喂给 `raop_play` 子进程。
+///
+/// 目标字符串形如 `classic://192.168.50.2:5000`（由 `media.rs` 去前缀后传入）。
+/// `raop_play` 从旧 Python 镜像搬来（只依赖 libstdc++/libc），参数与 `raop_sink.py` 一致。
+pub async fn run_classic_output(
+    target: &str,
+    mut pcm_rx: mpsc::Receiver<Vec<u8>>,
+    encrypt: bool,
+    mut ctl: watch::Receiver<OutputCtrl>,
+) -> Result<(), String> {
+    let (host, port) = match target.rsplit_once(':') {
+        Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(5000)),
+        None => (target.to_string(), 5000),
+    };
+    // `-a`（ALAC）是 AirPlay 标准编码，真机兼容性最好。实测（2026-11-17）：
+    // shairport-sync 3.3.8 下 ALAC 与 L16 均精确还原（440Hz 探测比值 =1.0000，
+    // 音乐互相关 0.78）；shairport 4.x 接收端对 L16 直接 fatal（could not
+    // initialise the codec context）、对 ALAC 解码失真——勿用 4.x 做验证接收端。
+    // `-e`：音频载荷 RSA/AES 加密（标准 RAOP 加密，libraop 内置 AirTunes 公钥）。
+    // 真实 AirPlay 1 设备可能只接受加密流；探测到 401/403/456 时自动启用。
+    let env_encrypt = std::env::var("MIAIR_RAOP_ENCRYPT").as_deref() == Ok("1");
+    let encrypt = encrypt || env_encrypt;
+    let mut args: Vec<String> = vec!["-a".into()];
+    if encrypt {
+        // `-u` 与 `-e` 成对：添加 Apple-Challenge 头
+        args.push("-e".into());
+        args.push("-u".into());
+    }
+    // 控制文件：桥侧 500ms 轮询媒体信息/封面，写入 DAAP/ART/PROGRESS 命令行
+    // （temp+rename 原子替换，cliraop 读取后删除；被接收端拒绝的行由 cliraop
+    // 保留重试，设备就绪前元数据不丢）。pid+port 保证并发实例不串文件。
+    let cmdfile = std::env::temp_dir().join(format!("miair_raop_cmd_{}_{}", std::process::id(), port));
+    args.extend([
+        "-p".into(), port.to_string(),
+        "-v".into(), "80".into(),
+        "-m".into(), "0,1,2".into(),
+        "-C".into(), cmdfile.to_string_lossy().into_owned(),
+        "-t".into(), "0".into(),
+        host.clone(),
+        "-".into(),
+    ]);
+    log::info!(
+        "classic RAOP 启动: raop_play {} → {host}:{port}",
+        args.join(" ")
+    );
+    // P9 真机发现：暂停超过 ~12s 后接收端（AirCast/shairport）会主动拆掉 RAOP
+    // 会话（dumpsys audio: started→paused→stopped+release），此时恢复只能收到静音。
+    // 恢复时若暂停超过阈值则重启 raop_play 重建会话（重新 RTSP/UDP，~0.3s）。
+    const PAUSE_RESTART_THRESHOLD: Duration = Duration::from_secs(6);
+
+    async fn spawn_raop(args: &[String]) -> Result<(tokio::process::Child, tokio::process::ChildStdin), String> {
+        let mut child = tokio::process::Command::new("raop_play")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("启动 raop_play 失败: {e}"))?;
+        let stdin = child.stdin.take().ok_or("raop_play stdin 不可用")?;
+        Ok((child, stdin))
+    }
+
+    let (mut child, mut stdin) = spawn_raop(&args).await?;
+    let mut resampler = Resampler::new();
+    let mut first = true;
+    let mut sent_bytes: u64 = 0;
+
+    // stderr 并发读取（spawn 后立即启动）：①管道缓冲（64KB）填满会阻塞 raop_play
+    // 本体——长会话（~18 分钟）即死锁，必须边产边读；②「每秒 played」是 INFO 噪声，
+    // 会耗光转发行数额度，单独计数只转发其余行（含 DAAP/ART 验收日志）。
+    let stderr_task = tokio::spawn({
+        let stderr = child.stderr.take();
+        async move {
+            let Some(mut err) = stderr else { return };
+            use tokio::io::AsyncBufReadExt;
+            let mut lines = tokio::io::BufReader::new(&mut err).lines();
+            let (mut forwarded, mut periodic, mut dropped) = (0usize, 0usize, 0usize);
+            while let Ok(Some(line)) = lines.next_line().await {
+                if line.contains(" ms after start), played ") {
+                    periodic += 1;
+                    continue;
+                }
+                if line.trim().is_empty() {
+                    continue;
+                }
+                if forwarded < 200 {
+                    log::info!("raop_play: {line}");
+                } else {
+                    dropped += 1;
+                }
+                forwarded += 1;
+            }
+            log::info!(
+                "raop_play stderr 汇总: {forwarded} 行转发 / {periodic} 行周期进度 / {dropped} 行超限"
+            );
+        }
+    });
+
+    // ---- 元数据驱动（classic 通道）----
+    // 手机对音频设备结构性不发位置（每秒 SetPosition 只发给带屏设备），进度按
+    // 最后一次锚点 + 墙钟外推；DAAP/ART 仅在变化时写，PROGRESS 每秒重发一次
+    // （raopcl_set_progress_ms 以 elapsed 重锚接收端 started_ts）。
+    use base64::Engine as _;
+    let b64 = |data: &[u8]| base64::engine::general_purpose::STANDARD.encode(data);
+    let write_cmd = |cmdfile: &std::path::Path, body: &str| -> bool {
+        let tmp = cmdfile.with_extension("tmp");
+        std::fs::write(&tmp, body)
+            .and_then(|_| std::fs::rename(&tmp, cmdfile))
+            .map_err(|e| {
+                log::warn!("classic 控制文件写入失败: {e}");
+            })
+            .is_ok()
+    };
+    let mut last_daap: Option<(String, String, String, u64)> = None;
+    let mut last_art: u64 = 0;
+    let mut last_progress: Option<Instant> = None;
+
+    log::info!("classic RAOP 输出已启动 → {host}:{port}");
+    // 元数据 tick 必须用循环外的 interval：select! 里每次迭代重建的 sleep 在
+    // biased+音频持续就绪时会被无限饿死（实测控制文件一次都没写出来）。
+    // interval 的 deadline 跨迭代累计，音频一有空隙 tick 即就绪。
+    let mut meta_tick = tokio::time::interval(Duration::from_millis(500));
+    meta_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // P9/S1-03：暂停=停送 PCM（管道保持，raop_play 播完缓冲即静音）；恢复=继续送。
+    let mut paused = false;
+    let mut paused_at: Option<Instant> = None;
+    loop {
+        tokio::select! {
+            biased;
+            _ = ctl.changed() => {
+                let state = ctl.borrow().clone();
+                if state.stop {
+                    log::info!("classic 输出收到 Close：收尾退出");
+                    break;
+                }
+                if state.paused != paused {
+                    paused = state.paused;
+                    if paused {
+                        paused_at = Some(Instant::now());
+                        log::info!("classic RAOP 暂停（停送 PCM，会话保持）");
+                    } else {
+                        let gap = paused_at.take().map(|t| t.elapsed()).unwrap_or_default();
+                        log::info!("classic RAOP 恢复（暂停 {}ms）", gap.as_millis());
+                        if gap >= PAUSE_RESTART_THRESHOLD {
+                            // 接收端大概率已拆会话：重启 raop_play 重建 RAOP 流。
+                            let _ = stderr_task.abort();
+                            child.start_kill().ok();
+                            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                            match spawn_raop(&args).await {
+                                Ok((c, s)) => {
+                                    child = c;
+                                    stdin = s;
+                                    first = true;
+                                    log::info!("classic RAOP 已重建会话（长暂停后恢复）");
+                                }
+                                Err(e) => {
+                                    log::warn!("classic RAOP 重启失败: {e}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                // classic/raop_play 固定 -v 80，暂不支持手机音量同步（S1-05 D2b）。
+            }
+            chunk = pcm_rx.recv() => {
+                let Some(chunk) = chunk else { break };
+                if paused {
+                    // 暂停期间丢弃新 PCM，保持队列干净；恢复后自然从新数据继续。
+                    continue;
+                }
+                let pcm = resampler.feed(&chunk);
+                if pcm.is_empty() {
+                    continue;
+                }
+                if let Err(e) = stdin.write_all(&pcm).await {
+                    log::warn!("raop_play 写入失败（子进程可能已退出）: {e}");
+                    break;
+                }
+                sent_bytes += pcm.len() as u64;
+                if first {
+                    first = false;
+                    log::info!("classic RAOP 首个 PCM 块已推送 ({}B @44.1k)", pcm.len());
+                }
+            }
+            _ = meta_tick.tick() => {
+                let Some(info) = crate::web::media_info() else { continue };
+                if !info.is_meaningful() {
+                    continue;
+                }
+                let mut body = String::new();
+                let dur_ms = info.duration_secs * 1000;
+                let key = (info.title.clone(), info.artist.clone(), info.album.clone(), dur_ms);
+                if last_daap.as_ref() != Some(&key) {
+                    body.push_str(&format!(
+                        "DAAP {} {} {} {}\n",
+                        dur_ms,
+                        b64(info.title.as_bytes()),
+                        b64(info.artist.as_bytes()),
+                        b64(info.album.as_bytes())
+                    ));
+                    last_daap = Some(key);
+                }
+                if let Some(art) = crate::artwork::snapshot() {
+                    if art.version != last_art && !art.bytes.is_empty() {
+                        body.push_str(&format!("ART {} {}\n", art.mime, b64(&art.bytes)));
+                        last_art = art.version;
+                    }
+                }
+                if last_progress.map(|t| t.elapsed() >= Duration::from_secs(1)).unwrap_or(true) {
+                    last_progress = Some(Instant::now());
+                    let pos_ms = info.position_secs as u128 * 1000
+                        + info.updated.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+                    body.push_str(&format!("PROGRESS {pos_ms} {dur_ms}\n"));
+                }
+                if !body.is_empty() && !write_cmd(&cmdfile, &body) {
+                    // 写失败整批重发
+                    last_daap = None;
+                    last_art = 0;
+                    last_progress = None;
+                }
+            }
+        }
+    }
+    drop(stdin);
+    let _ = std::fs::remove_file(&cmdfile);
+    match tokio::time::timeout(Duration::from_secs(8), child.wait()).await {
+        Ok(Ok(status)) => log::warn!(
+            "classic RAOP 退出: code={:?}，本次播放 {} 字节",
+            status.code(),
+            sent_bytes
+        ),
+        Ok(Err(e)) => log::warn!("classic RAOP 等待失败: {e}"),
+        Err(_) => log::warn!("classic RAOP 未在 8s 内退出（kill_on_drop 处理）"),
+    }
+    // 等待 stderr 读取器收尾（子进程退出即 EOF，通常瞬间完成）
+    let _ = tokio::time::timeout(Duration::from_secs(2), stderr_task).await;
+    Ok(())
+}
+
