@@ -162,7 +162,7 @@ pub async fn refresh_once() -> usize {
     // 宽限：本轮未出现的设备连续多轮缺席才移除（发现抖动不应导致虚拟音箱
     // 下线/上线闪断——手机侧会把消失的设备从 MiPlay 列表里移除，重建后发现
     // 很难恢复）。45 轮 × 8s ≈ 6 分钟；真机彻底关机后最多 6 分钟从列表消失。
-    const MISS_GRACE_ROUNDS: u32 = 45;
+    const MISS_GRACE_ROUNDS: u8 = 45;
     let present: Vec<String> = next.iter().map(|d| d.instance_key.clone()).collect();
     if let Ok(mut miss_guard) = misses().lock() {
         if let Ok(prev) = discoveries().read() {
