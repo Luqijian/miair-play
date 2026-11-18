@@ -179,7 +179,7 @@ impl LyraMptServer {
             interval.tick().await; // 首次立即返回
             loop {
                 interval.tick().await;
-                let mut dead: Vec<(u32, IpAddr, u16)> = Vec::new();
+                let dead: Vec<(u32, IpAddr, u16)> = Vec::new();
                 let mut to_send: Vec<(SocketAddr, Arc<UdpSocket>, Vec<u8>)> = Vec::new();
                 if let Ok(mut st) = state.lock() {
                     let keys: Vec<(u32, IpAddr, u16)> = st.sessions.keys().cloned().collect();
