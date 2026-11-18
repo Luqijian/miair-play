@@ -680,15 +680,25 @@ pub async fn run_classic_output(
         "classic RAOP 启动: raop_play {} → {host}:{port}",
         args.join(" ")
     );
-    let mut child = tokio::process::Command::new("raop_play")
-        .args(&args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("启动 raop_play 失败: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("raop_play stdin 不可用")?;
+    // P9 真机发现：暂停超过 ~12s 后接收端（AirCast/shairport）会主动拆掉 RAOP
+    // 会话（dumpsys audio: started→paused→stopped+release），此时恢复只能收到静音。
+    // 恢复时若暂停超过阈值则重启 raop_play 重建会话（重新 RTSP/UDP，~0.3s）。
+    const PAUSE_RESTART_THRESHOLD: Duration = Duration::from_secs(6);
+
+    async fn spawn_raop(args: &[String]) -> Result<(tokio::process::Child, tokio::process::ChildStdin), String> {
+        let mut child = tokio::process::Command::new("raop_play")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("启动 raop_play 失败: {e}"))?;
+        let stdin = child.stdin.take().ok_or("raop_play stdin 不可用")?;
+        Ok((child, stdin))
+    }
+
+    let (mut child, mut stdin) = spawn_raop(&args).await?;
     let mut resampler = Resampler::new();
     let mut first = true;
     let mut sent_bytes: u64 = 0;
@@ -751,6 +761,7 @@ pub async fn run_classic_output(
     meta_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // P9/S1-03：暂停=停送 PCM（管道保持，raop_play 播完缓冲即静音）；恢复=继续送。
     let mut paused = false;
+    let mut paused_at: Option<Instant> = None;
     loop {
         tokio::select! {
             biased;
@@ -762,7 +773,31 @@ pub async fn run_classic_output(
                 }
                 if state.paused != paused {
                     paused = state.paused;
-                    log::info!("classic RAOP {}（停送 PCM，会话保持）", if paused { "暂停" } else { "恢复" });
+                    if paused {
+                        paused_at = Some(Instant::now());
+                        log::info!("classic RAOP 暂停（停送 PCM，会话保持）");
+                    } else {
+                        let gap = paused_at.take().map(|t| t.elapsed()).unwrap_or_default();
+                        log::info!("classic RAOP 恢复（暂停 {}ms）", gap.as_millis());
+                        if gap >= PAUSE_RESTART_THRESHOLD {
+                            // 接收端大概率已拆会话：重启 raop_play 重建 RAOP 流。
+                            let _ = stderr_task.abort();
+                            child.start_kill().ok();
+                            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                            match spawn_raop(&args).await {
+                                Ok((c, s)) => {
+                                    child = c;
+                                    stdin = s;
+                                    first = true;
+                                    log::info!("classic RAOP 已重建会话（长暂停后恢复）");
+                                }
+                                Err(e) => {
+                                    log::warn!("classic RAOP 重启失败: {e}");
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 // classic/raop_play 固定 -v 80，暂不支持手机音量同步（S1-05 D2b）。
             }
