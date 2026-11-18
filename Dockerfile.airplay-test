@@ -1,0 +1,7 @@
+# AirPlay 测试接收端（Alpine）：shairport-sync + socat 导出 PCM 到 TCP 9999
+FROM mikebrady/shairport-sync:latest
+
+RUN apk add --no-cache socat
+
+# stdout PCM → TCP 9999（Windows pcm_player 连接播放）
+CMD sh -c 'shairport-sync -v -o stdout --name "MiAirPlay Test Speaker" -- output_rate=44100 output_format=S16_LE output_channels=2 | socat -u TCP-LISTEN:9999,reuseaddr,fork -'

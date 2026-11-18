@@ -1,0 +1,45 @@
+[package]
+name = "miaird"
+version = "0.3.0"
+edition = "2021"
+description = "MiAirPlay 桥接守护进程（Rust 移植）：小米妙播 → AirPlay"
+license = "MIT"
+# 部署环境（iStoreOS Docker）可用的构建镜像为 rust:1.83，锁定 MSRV
+# 使 Cargo 解析器在依赖冲突时降级到 1.83 兼容版本（见 .cargo/config.toml）
+rust-version = "1.83"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "sync", "process", "signal"] }
+socket2 = "0.5"
+aes-gcm = "0.10"
+aes = "0.8"
+p256 = { version = "0.13", features = ["ecdh"] }
+hkdf = "0.12"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+base64 = "0.22"
+uuid = { version = "1", features = ["v5"] }
+rand = "0.8"
+serde_json = { version = "1", features = ["preserve_order"] }
+serde = { version = "1", features = ["derive"] }
+log = "0.4"
+env_logger = "0.11"
+x25519-dalek = { version = "=2.0.1", features = ["static_secrets"] }
+ed25519-dalek = "=2.1.1"
+axum = "=0.7.9"
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
+image-webp = "0.2.4"
+jpeg-encoder = "0.6.1"
+
+[build-dependencies]
+cc = "1"
+
+[[bin]]
+name = "miaird"
+path = "src/main.rs"
+
+[lib]
+name = "miaird"
+path = "src/lib.rs"

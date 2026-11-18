@@ -1,0 +1,11 @@
+{
+  "plugins": {
+    "enabledPlugins": {
+      "design@zcode-plugins-official": true,
+      "visualize@zcode-plugins-official": true,
+      "android-emulator@zcode-plugins-official": true,
+      "computer-use@zcode-plugins-official": true
+    },
+    "visualizeDefaultOffMigrated": true
+  }
+}

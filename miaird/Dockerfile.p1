@@ -1,0 +1,64 @@
+# MiAirPlay 0.3.0 运行镜像（纯 Rust 守护进程 + ffmpeg 外部解码）
+# 依赖已 vendor 离线化，构建零网络；rust:1.83-slim 为 iStoreOS 镜像代理唯一可达版本。
+# 构建：仓库根目录执行 `docker compose build miaird`（必须 --network host）
+FROM rust:1.83-slim AS builder
+WORKDIR /build
+
+# iStoreOS 仅 ~4GB 内存：默认并行 rustc 会耗尽内存疯狂 swap（load 40+）。
+# 限 2 job 让编译 fits 内存，反而更快。
+ENV CARGO_BUILD_JOBS=2
+
+RUN apt-get update && apt-get install -y --no-install-recommends gcc && rm -rf /var/lib/apt/lists/*
+
+# ---------------------------------------------------------------------------
+# 第 1 层：依赖预编译（只在 Cargo.toml / Cargo.lock / build.rs / vendor 变化时失效）
+#
+# 用最小占位源码把 167 个 crate 的编译产物固化进镜像层；之后改 src/*.rs
+# 只重编 miaird 自身，不再全量重来（此前每次改代码要 30–50 分钟）。
+# ---------------------------------------------------------------------------
+COPY miaird/Cargo.toml miaird/Cargo.lock miaird/build.rs ./
+COPY miaird/.cargo .cargo/
+COPY miaird/vendor ./vendor
+RUN mkdir -p src \
+    && printf 'fn main() {}\n' > src/main.rs \
+    && printf '\n' > src/lib.rs \
+    && cargo build --release \
+    && rm -rf src \
+    && rm -f target/release/miaird \
+    && rm -rf target/release/.fingerprint/miaird-* \
+              target/release/deps/miaird-* \
+              target/release/deps/libmiaird-*
+
+# ---------------------------------------------------------------------------
+# 第 2 层：业务源码（每次改 Rust 代码只重建此层及之后）
+# ---------------------------------------------------------------------------
+COPY miaird/src ./src
+RUN cargo build --release
+
+# 前端构建产物（由 web.rs 托管）
+COPY webui/dist /build/webui
+
+# ---------------------------------------------------------------------------
+# runtime：bookworm-slim + 静态 ffmpeg（单文件）+ raop_play，无 Python、无 apt。
+# 二进制由 rust:1.83-slim（同为 bookworm / glibc 2.36）编译，运行时 ABI 一致。
+# ---------------------------------------------------------------------------
+FROM debian:bookworm-slim
+# 不跑 apt：raop_play 只缺 libstdc++/libgcc，直接从同版本 builder 镜像拷（省掉
+# apt 索引与 ca-certificates，约少 90MB 层体积）。静态 ffmpeg 自带全部编解码器。
+COPY --from=builder /usr/lib/x86_64-linux-gnu/libstdc++.so.6* /usr/lib/x86_64-linux-gnu/
+# 静态 ffmpeg：单文件自带全部编解码器（Debian 包会拖进约 460MB 依赖树）。
+# 取回方式见 scripts/fetch-static-ffmpeg.sh（走 SOCKS5 代理）。
+# --chmod 直接给执行位：若用 `RUN chmod` 会因 CoW 把 76MB 的 ffmpeg 复制进新层，
+# 镜像体积白白翻倍（实测 247MB → 167MB）。
+COPY --chmod=0755 vendor-bin/ffmpeg /usr/local/bin/ffmpeg
+# classic AirPlay 1 / RAOP 输出复用旧镜像里的 raop_play（动态链接，仅需 libstdc++/libc）。
+COPY --chmod=0755 vendor-bin/raop_play /usr/local/bin/raop_play
+# raop_play 运行期 dlopen OpenSSL（libraop 的 RSA/AES 走 libcrypto），
+# 缺库时会在 raopcl_create 直接段错误。bookworm 的 .so.3 与旧镜像一致。
+COPY vendor-bin/libcrypto.so.3 vendor-bin/libssl.so.3 /usr/lib/x86_64-linux-gnu/
+RUN mkdir -p /data /usr/local/share/miair \
+    && ffmpeg -hide_banner -version | head -1
+COPY --from=builder /build/target/release/miaird /usr/local/bin/miaird
+COPY --from=builder /build/webui /usr/local/share/miair/webui
+EXPOSE 18080
+ENTRYPOINT ["miaird"]

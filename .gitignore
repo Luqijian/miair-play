@@ -1,0 +1,28 @@
+# Rust
+miaird/target/
+**/*.rs.bk
+
+# Node / webui
+webui/node_modules/
+webui/dist/
+
+# Python
+__pycache__/
+.pytest_cache/
+*.pyc
+.venv/
+
+# 大体积第三方证据副本（保留在磁盘，不入库；见 docs/06-sources.md）
+downloads/
+.research/MiPlayForWindows/
+
+# 运行期数据与抓包
+data/
+*.wav
+*.pcap
+*.pcapng
+
+# IDE / 系统
+.idea/
+.vscode/
+Thumbs.db

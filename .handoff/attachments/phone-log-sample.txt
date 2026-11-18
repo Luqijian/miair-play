@@ -1,0 +1,44 @@
+# 手机侧关键日志样例（2026-11-14 抓取）
+
+## 设备发现（5355 路径，discoveryProtocol=1）
+```
+Cir_Miplay_MiPlayQuickService: Discovery-onDeviceFound:type:4,6850250,192.168.,A95000FA
+Cir_Miplay_MiPlayQuickService: MiPlayDevice{id=693108986, name='192.168.', deviceType=0, i='6850250', m='A95000FA', discoveryProtocol=1, po=8899, idhash='jxXQ', mRemoteDeviceSupportLanP2P=0}
+```
+- type:4 = dev=4；6850250 = IP 简写（192.168.50.250 → "68"+"50"+"250"）
+- name='192.168.' 降级 = 5355 TXT JSON 无 name 字段（ESP32 模板如此）
+- po=8899 = 控制端口 ✓；idhash 每次扫描变化（f8mf/jxXQ）→ 手机对 5355 记录的 idhash 做了混淆或随机化，说明 5355 的 idhash 校验比想象宽松
+
+## lyra 层解析成功样例（此前 zeroconf 单播响应时）
+```
+lyra-device: DeviceManagerImpl::AddDeviceInfo:265 device_info={device_type=5,device_id=A95000FA,device_name=4D69416972506C61792054657374,...,link_addr={medium_type=100(wifi_lan1), ip=192.$)+.(#.250, port=60949, direct_connected=false},...}
+```
+- device_name hex = "MiAirPlay Test" ✓ 说明 lyra 层能从 mDNS 响应解析名字
+- port=60949 = 当时 zeroconf 响应的随机源端口 → 手机直接拿来当 KCP 连接端口
+
+## lyra 连接状态机（对真机正常 / 对我们失败）
+```
+正常（真机 40B169D7/5B2CE7D7）:
+  PhysConnHandler::SendPayload:164 finish, data={..., len=15}
+  OnConnTransDataReceived:273 ... data={..., len=21}
+  InitialConnectedState::OnReceiveData:68 frame_type=5(keep_alive_response), data.len=21
+
+我们（A95000FA，修复前）:
+  InitialRequestSyncDeviceInfoState::StartTimer:187 phys_conn_id=..., device_id=A95000FA, timeout=4500(ms)
+  TransitionToState:229 ... old_state=3(sync_device_info), new_state=5(connect_failed)
+  OnPhysConnConnectFailed:150 ... code=16006, msg="physical conn timeout"
+```
+
+## 手机发来的 MPT/KCP 首帧（107B，应用帧 83B protobuf）
+```
+UDP payload: 78563412 51 00 0010 05000000 00000000 00000000 53000000 | 09040053...
+KCP: conv=0x12345678 cmd=0x51(81 PUSH) frg=0 wnd=16 ts=5 sn=0 una=0 len=83
+应用帧 protobuf 片段: 0904 0053 124d124b 08bd888ef908 1001 1a41 08a3febbca9d3412 3212 083532413841323634 1801 2204 35323436 2801 3212 e6a8aae5a198e79a84 4d692031302050726f("Mi 10 Pro") 48a301 5205 0d6b1c0000 188002 288001
+```
+
+## 手机 lyra 单播查询样例（对真机 .227）
+```
+lyra-mdns-core: onQuery takes 10 ms to first find, rs_service={{instance=5B2CE7D7._mi-connect._udp.local, type=_mi-connect._udp.local, ipv4=192.$)+.(#.227, port=56666, hostname=5B2CE7D7.local, ifname=wlan0, ttl=120, txt=[DebugInfo=..., MediumType=256, apps=[5], appsData=..., dev=4, flags=...]}}
+```
+- 手机对已知设备会发**单播 mDNS 查询**到设备 IP:5353 并拿到完整记录——真机音箱实际响应了此查询（此前"真机不响应 5355"结论只适用 5355 端口；5353 单播真机是响应的）
+- 真机 TXT 顺序: DebugInfo,MediumType,apps,appsData,dev,flags,idHash,mac,sec,version（字母序）

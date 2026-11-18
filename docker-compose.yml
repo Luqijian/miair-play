@@ -1,0 +1,56 @@
+# MiAirPlay — Rust 0.3.0 主服务（纯 Rust AP2 + 自动桥接 + WebUI）
+#
+# 启动：  docker compose up -d --build miaird
+#
+# 默认为【自动桥接模式】：自动发现局域网全部 AirPlay 音箱（mDNS
+# _airplay/_raop），每台按 /data/mappings.json 的映射生成一个虚拟音箱实例
+# （虚拟 IP 从 .250 起按需分配，名字透传真音箱名），映射在 WebUI「设备」页编辑。
+#
+# 静态模式（兼容旧配置）：设置 MIAIR_INSTANCES 后完全按 env 装配，不做自动桥接：
+#   MIAIR_INSTANCES="A@192.168.50.252@192.168.50.10:5000;B@192.168.50.253@classic://192.168.50.2:5000"
+# 一次性迁移：自动模式首启且 mappings.json 不存在时，会把 env 实例导入映射表，
+# 之后可从 compose 移除 MIAIR_INSTANCES。
+#
+# 虚拟 IP 池：基址 MIAIR_IP_BASE（默认 192.168.50.250）+ 数量 MIAIR_IP_COUNT
+# （默认 5，与 scripts/deploy.sh 的别名循环一致；DHCP 池为 .100-.249）。
+#
+# 注意：MIAIR_AP2_TARGET 已废弃。
+#
+# Python 0.2.0 已于 2026-11-16 下线（容器停止、compose 服务移除）。
+# 镜像 miair-play:0.2.0 仍保留在本地，如需临时回滚可手工 run：
+#   docker run -d --name miair-play-rollback --network host \
+#     -v /root/docker/miair_play/data:/data miair-play:0.2.0 \
+#     --name MiAirPlay-Test --address 192.168.50.250 \
+#     --raop-mode classic --raop-target 192.168.50.2:5000 --capture-dir /data
+
+services:
+  miaird:
+    build:
+      context: .
+      dockerfile: miaird/Dockerfile.p1
+      network: host
+    image: miair-play:0.3.0
+    container_name: miaird
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      # 静态模式开关：留空 = 自动桥接模式（默认）
+      - "MIAIR_INSTANCES=${MIAIR_INSTANCES:-}"
+      - "MIAIR_IP_BASE=${MIAIR_IP_BASE:-192.168.50.250}"
+      - "MIAIR_IP_COUNT=${MIAIR_IP_COUNT:-5}"
+      # 身份代际：手机妙播按 device_id 持久缓存显示名；缓存污染时 +1 即全员
+      # 换新 ID，面板立即显示广播真名（2026-11-17 升为 1）
+      - "MIAIR_ID_GEN=${MIAIR_ID_GEN:-1}"
+      - "MIAIR_DEVICE_TYPE=${MIAIR_DEVICE_TYPE:-2}"
+      - "MIAIR_DUMP_MEDIA=${MIAIR_DUMP_MEDIA:-0}"
+      - "MIAIR_CMD_TRACE=${MIAIR_CMD_TRACE:-0}"
+      - "MIAIR_WEB_PORT=${MIAIR_WEB_PORT:-18080}"
+      - "MIAIR_TS_PROBE=${MIAIR_TS_PROBE:-0}"
+      - "RUST_LOG=${RUST_LOG:-miaird=info,miaird::lyra=warn}"
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

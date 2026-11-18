@@ -1,0 +1,17 @@
+# libraop 发送端（M2 RaopSink 核心）：系统 openssl 替代 libopenssl 子模块
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN sed -i 's|archive.ubuntu.com|mirrors.ustc.edu.cn|g; s|security.ubuntu.com|mirrors.ustc.edu.cn|g' /etc/apt/sources.list && \
+    apt-get update && apt-get install -y --no-install-recommends \
+        build-essential cmake libssl-dev libcurl4-openssl-dev git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+COPY libraop /src/libraop
+
+# 用系统 openssl 替换不可达的 libopenssl 子模块；libmdns 用仓库自带 linux 预编译库
+RUN cd /src/libraop && \
+    sed -i 's|${BASE}/libopenssl/targets/${HOST}/${PLATFORM}/include|/usr/include|; s|${BASE}/libopenssl/targets/${HOST}/${PLATFORM}/libopenssl.${LIB}|ssl crypto|' CMakeLists.txt && \
+    mkdir -p build && cd build && cmake .. -DCMAKE_BUILD_TYPE=Release && make -j$(nproc) 2>&1 | tail -5 && \
+    find . -name "raop_play*" -type f | head -3 && find . -name "*.so*" | head -5

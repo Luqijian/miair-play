@@ -1,0 +1,28 @@
+[project]
+name = "miair_play"
+version = "0.1.0"
+description = "MiAirPlay: Xiaomi Miaobo -> AirPlay bridge"
+requires-python = ">=3.10"
+dependencies = [
+    "zeroconf>=0.38.0",
+    "pycryptodome>=3.15.0",
+    "aiohttp>=3.9.0",
+    "fastapi>=0.110.0",
+    "uvicorn>=0.29.0",
+    # lyra MPT/KCP 会话（kcp.extension.KCP，有 cp312 manylinux wheel）
+    "kcp==0.1.6",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.0", "pytest-asyncio>=0.23"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

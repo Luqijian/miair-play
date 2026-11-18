@@ -1,0 +1,11 @@
+downloads
+vendor
+webui/node_modules
+webui/src
+webui/*.tsbuildinfo
+tests
+**/__pycache__
+data
+*.wav
+*.pcap
+.git

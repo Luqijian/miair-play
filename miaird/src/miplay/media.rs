@@ -1,0 +1,576 @@
+//! MiPlay WFD 媒体层（移植自 `src/miair_play/miplay/media.py`）。
+//!
+//! 链路：RTSP 交错帧（`$`|channel|u16 BE len）→ RTP(PT=33) → MPEG-TS →
+//! `TsDecryptor` 逐 PES 解密前缀 → ffmpeg(AAC→s16le 48k/2ch) → WAV + 峰值日志。
+//!
+//! 硬事实（真机验证）：音频 PID 0x1100、PES IV 必须按 `pes[7]` 标志位跳可选头，
+//! CBC 整段 elementary 前缀一次解完；`streamIV` 是持久状态，私有 IV 会覆盖。
+
+use std::fs::{File, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use aes::cipher::{BlockDecrypt, KeyInit};
+use aes::Aes128;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
+
+pub const MEDIA_MAGIC: u8 = 0x24;
+pub const MEDIA_HEADER_SIZE: usize = 4;
+pub const MAX_MEDIA_PAYLOAD: usize = 0xFFFF;
+pub const RTP_HEADER_SIZE: usize = 12;
+pub const RTP_MPEGTS_PAYLOAD_TYPE: u8 = 33;
+pub const MPEGTS_PACKET_SIZE: usize = 188;
+pub const AUDIO_PID: u16 = 0x1100;
+pub const TS_SYNC_BYTE: u8 = 0x47;
+pub const ENCRYPT_PREFIX: usize = 256;
+pub const AES_BLOCK_LEN: usize = 16;
+pub const PCM_READ_SIZE: usize = 48_000 * 2 * 2 / 50;
+
+/// PCM → AP2 发送队列上限。每块 20ms，24 块 = 480ms；接收端会排空并只保留
+/// 最新约 150ms，因此稳态端到端延迟被钉在几百毫秒而不是数秒。
+const AP2_QUEUE_CAPACITY: usize = 24;
+static FULL_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+type MediaResult<T> = Result<T, String>;
+
+/// RTSP 交错帧拆包；长度是 u16 BE（CastFabric 曾误用 24 位，channel=1 会错位）。
+#[derive(Debug, Default)]
+pub struct MediaFrameBuffer {
+    buffer: Vec<u8>,
+    maximum: usize,
+}
+
+impl MediaFrameBuffer {
+    pub fn new() -> Self {
+        Self { buffer: Vec::new(), maximum: MAX_MEDIA_PAYLOAD }
+    }
+
+    pub fn feed(&mut self, data: &[u8]) -> MediaResult<Vec<Vec<u8>>> {
+        self.buffer.extend_from_slice(data);
+        let mut frames = Vec::new();
+        while self.buffer.len() >= MEDIA_HEADER_SIZE {
+            if self.buffer[0] != MEDIA_MAGIC {
+                self.buffer.clear();
+                return Err("invalid media-frame magic".into());
+            }
+            let channel = self.buffer[1];
+            let length = u16::from_be_bytes([self.buffer[2], self.buffer[3]]) as usize;
+            if length == 0 || length > self.maximum {
+                self.buffer.clear();
+                return Err("media payload length exceeds safety limit".into());
+            }
+            let frame_length = MEDIA_HEADER_SIZE + length;
+            if self.buffer.len() < frame_length {
+                break;
+            }
+            if channel == 0 {
+                frames.push(self.buffer[MEDIA_HEADER_SIZE..frame_length].to_vec());
+            }
+            self.buffer.drain(..frame_length);
+        }
+        Ok(frames)
+    }
+}
+
+pub fn validate_transport_stream(payload: &[u8]) -> MediaResult<()> {
+    if payload.is_empty() || payload.len() % MPEGTS_PACKET_SIZE != 0 {
+        return Err("MPEG-TS payload must contain complete 188-byte packets".into());
+    }
+    for off in (0..payload.len()).step_by(MPEGTS_PACKET_SIZE) {
+        if payload[off] != TS_SYNC_BYTE {
+            return Err("MPEG-TS sync byte is missing".into());
+        }
+    }
+    Ok(())
+}
+
+pub fn decode_rtp_mpegts(packet: &[u8]) -> MediaResult<Vec<u8>> {
+    if packet.len() < RTP_HEADER_SIZE + MPEGTS_PACKET_SIZE {
+        return Err("RTP packet is truncated".into());
+    }
+    if packet[0] != 0x80 {
+        return Err("unsupported RTP header flags".into());
+    }
+    let payload_type = packet[1] & 0x7F;
+    if payload_type != RTP_MPEGTS_PAYLOAD_TYPE {
+        return Err(format!("unsupported RTP payload type {payload_type}"));
+    }
+    let ts = packet[RTP_HEADER_SIZE..].to_vec();
+    validate_transport_stream(&ts)?;
+    Ok(ts)
+}
+
+fn is_adts(data: &[u8]) -> bool {
+    data.len() >= 7 && data[0] == 0xFF && (data[1] & 0xF6) == 0xF0
+}
+
+/// 按 PES 可选头布局定位私有数据 IV（FusionPlay `pes_private_data_iv`）。
+fn pes_private_data_iv(pes: &[u8], payload_offset: usize) -> Option<[u8; 16]> {
+    if pes.len() < 9 || payload_offset > pes.len() {
+        return None;
+    }
+    let flags = pes[7];
+    if flags & 0x01 == 0 {
+        return None;
+    }
+    let mut cursor = 9usize;
+    if flags & 0x80 != 0 {
+        cursor += 5;
+        if flags & 0xC0 == 0xC0 {
+            cursor += 5;
+        }
+    }
+    if flags & 0x20 != 0 {
+        cursor += 6;
+    }
+    if flags & 0x10 != 0 {
+        cursor += 3;
+    }
+    if cursor + 17 > payload_offset || cursor >= pes.len() {
+        return None;
+    }
+    if pes[cursor] & 0x80 == 0 {
+        return None;
+    }
+    let mut iv = [0u8; 16];
+    iv.copy_from_slice(&pes[cursor + 1..cursor + 17]);
+    Some(iv)
+}
+
+fn aes128_cbc_decrypt(key: &[u8], iv: &[u8; 16], ciphertext: &[u8]) -> MediaResult<Vec<u8>> {
+    if key.len() != 16 || ciphertext.len() % 16 != 0 {
+        return Err("AES-128-CBC input is misaligned".into());
+    }
+    let cipher = Aes128::new_from_slice(key).map_err(|e| e.to_string())?;
+    let mut prev = *iv;
+    let mut plain = Vec::with_capacity(ciphertext.len());
+    for chunk in ciphertext.chunks_exact(16) {
+        let mut block = *aes::Block::from_slice(chunk);
+        let saved = block;
+        cipher.decrypt_block(&mut block);
+        for i in 0..16 {
+            block[i] ^= prev[i];
+        }
+        prev = saved.into();
+        plain.extend_from_slice(&block);
+    }
+    Ok(plain)
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct DecryptorStats {
+    pub pes_completed: u64,
+    pub pes_skipped_adts: u64,
+    pub pes_no_iv: u64,
+    pub decrypted_prefixes: u64,
+}
+
+/// 一个 span 记录 PES 载荷在某个解密输出 buffer 中的落点。
+/// `live=false` 表示属于上一次 decrypt 调用（数据已交给 ffmpeg，无法回写），
+/// 与 Python 实现行为等价。
+#[derive(Debug, Clone, Copy)]
+struct PesSpan {
+    pos: usize,
+    len: usize,
+    out_offset: usize,
+    live: bool,
+}
+
+pub struct TsDecryptor {
+    key: Option<Vec<u8>>,
+    initial_iv: Option<Vec<u8>>,
+    stream_iv: [u8; 16],
+    have_iv: bool,
+    pes: Vec<u8>,
+    spans: Vec<PesSpan>,
+    pub stats: DecryptorStats,
+}
+
+impl TsDecryptor {
+    pub fn new(key: Option<Vec<u8>>, initial_iv: Option<Vec<u8>>) -> Self {
+        Self {
+            key,
+            initial_iv,
+            stream_iv: [0u8; 16],
+            have_iv: false,
+            pes: Vec::new(),
+            spans: Vec::new(),
+            stats: DecryptorStats::default(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pes.clear();
+        self.spans.clear();
+        self.have_iv = false;
+    }
+
+    pub fn decrypt(&mut self, data: &[u8]) -> MediaResult<Vec<u8>> {
+        let Some(key) = self.key.clone() else {
+            return Ok(data.to_vec());
+        };
+        if !self.have_iv {
+            if let Some(initial) = &self.initial_iv {
+                let mut iv = [0u8; 16];
+                let n = initial.len().min(16);
+                iv[..n].copy_from_slice(&initial[..n]);
+                self.stream_iv = iv;
+                self.have_iv = true;
+            }
+        }
+        let mut out = data.to_vec();
+        for span in &mut self.spans {
+            span.live = false;
+        }
+        let mut pos_in_pes = self.pes.len();
+
+        for off in (0..out.len().saturating_sub(MPEGTS_PACKET_SIZE - 1)).step_by(MPEGTS_PACKET_SIZE) {
+            let pkt = &out[off..off + MPEGTS_PACKET_SIZE];
+            if pkt[0] != TS_SYNC_BYTE {
+                continue;
+            }
+            let pid = ((pkt[1] as u16 & 0x1F) << 8) | pkt[2] as u16;
+            if pid != AUDIO_PID {
+                continue;
+            }
+            let afc = (pkt[3] >> 4) & 0x03;
+            if afc == 0 || afc == 2 {
+                continue;
+            }
+            let pay_off = 4 + if afc == 3 { 1 + pkt[4] as usize } else { 0 };
+            if pay_off >= MPEGTS_PACKET_SIZE {
+                continue;
+            }
+            let pusi = pkt[1] & 0x40 != 0;
+            if pusi {
+                self.finish_pes(&key, &mut out)?;
+                self.pes.clear();
+                self.spans.clear();
+                pos_in_pes = 0;
+            }
+            let n = MPEGTS_PACKET_SIZE - pay_off;
+            self.spans.push(PesSpan { pos: pos_in_pes, len: n, out_offset: off + pay_off, live: true });
+            pos_in_pes += n;
+            self.pes.extend_from_slice(&out[off + pay_off..off + MPEGTS_PACKET_SIZE]);
+        }
+        self.finish_pes(&key, &mut out)?;
+        Ok(out)
+    }
+
+    fn finish_pes(&mut self, key: &[u8], out: &mut [u8]) -> MediaResult<()> {
+        if self.pes.len() < 9 || self.pes[..4] != [0x00, 0x00, 0x01, 0xC0] {
+            return Ok(());
+        }
+        let declared = ((self.pes[4] as usize) << 8) | self.pes[5] as usize;
+        if declared > 0 && self.pes.len() < declared + 6 {
+            return Ok(());
+        }
+        let payload_offset = 9 + self.pes[8] as usize;
+        if payload_offset >= self.pes.len() {
+            return Ok(());
+        }
+        self.stats.pes_completed += 1;
+        let elementary = self.pes[payload_offset..].to_vec();
+        if is_adts(&elementary) {
+            self.stats.pes_skipped_adts += 1;
+            return Ok(());
+        }
+        if let Some(iv) = pes_private_data_iv(&self.pes, payload_offset) {
+            self.stream_iv = iv;
+            self.have_iv = true;
+        } else if !self.have_iv {
+            self.stats.pes_no_iv += 1;
+            return Ok(());
+        }
+        let enc_len = elementary.len().min(ENCRYPT_PREFIX) / AES_BLOCK_LEN * AES_BLOCK_LEN;
+        if enc_len == 0 {
+            return Ok(());
+        }
+        let plain = aes128_cbc_decrypt(key, &self.stream_iv, &elementary[..enc_len])?;
+        let spans = self.spans.clone();
+        for span in spans {
+            let seg_end = span.pos + span.len;
+            let lo = span.pos.max(payload_offset);
+            let hi = seg_end.min(payload_offset + enc_len);
+            if hi > lo && span.live {
+                let dst = span.out_offset + (lo - span.pos);
+                let src = lo - payload_offset;
+                let count = hi - lo;
+                if dst + count <= out.len() && src + count <= plain.len() {
+                    out[dst..dst + count].copy_from_slice(&plain[src..src + count]);
+                }
+            }
+        }
+        self.stats.decrypted_prefixes += 1;
+        Ok(())
+    }
+}
+
+fn write_wav_header(file: &mut File, data_bytes: u32) -> std::io::Result<()> {
+    let channels: u16 = 2;
+    let sample_rate: u32 = 48_000;
+    let bits: u16 = 16;
+    let block_align = channels * bits / 8;
+    let byte_rate = sample_rate * block_align as u32;
+    let mut h = Vec::with_capacity(44);
+    h.extend_from_slice(b"RIFF");
+    h.extend_from_slice(&(36u32 + data_bytes).to_le_bytes());
+    h.extend_from_slice(b"WAVEfmt ");
+    h.extend_from_slice(&16u32.to_le_bytes());
+    h.extend_from_slice(&1u16.to_le_bytes());
+    h.extend_from_slice(&channels.to_le_bytes());
+    h.extend_from_slice(&sample_rate.to_le_bytes());
+    h.extend_from_slice(&byte_rate.to_le_bytes());
+    h.extend_from_slice(&block_align.to_le_bytes());
+    h.extend_from_slice(&bits.to_le_bytes());
+    h.extend_from_slice(b"data");
+    h.extend_from_slice(&data_bytes.to_le_bytes());
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&h)?;
+    file.flush()
+}
+
+fn peak_of_pcm(chunk: &[u8]) -> i32 {
+    let mut peak = 0i32;
+    for pair in chunk.chunks_exact(2) {
+        let sample = i16::from_le_bytes([pair[0], pair[1]]) as i32;
+        peak = peak.max(sample.abs());
+    }
+    peak
+}
+
+const TS_PROBE_LIMIT: u64 = 512 * 1024;
+
+fn probe_append(path: &str, data: &[u8]) {
+    let used = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if used >= TS_PROBE_LIMIT {
+        return;
+    }
+    let allowed = (TS_PROBE_LIMIT - used) as usize;
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(&data[..data.len().min(allowed)]);
+    }
+}
+
+pub struct FfmpegDecoder {
+    stdin: Option<ChildStdin>,
+    child: Child,
+    pcm_task: Option<tokio::task::JoinHandle<()>>,
+    /// P4 纯 Rust：AP2 发送任务（由 MIAIR_AP2_TARGET 启用）。
+    ap2_task: Option<tokio::task::JoinHandle<()>>,
+    pub wav_path: PathBuf,
+    first_input: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
+    ts_probe: bool,
+}
+
+impl FfmpegDecoder {
+    pub async fn start(
+        ffmpeg: &str,
+        ts_probe: bool,
+        ap2_target: Option<&str>,
+        speaker_name: &str,
+    ) -> MediaResult<Self> {
+        let mut child = Command::new(ffmpeg)
+            .args([
+                "-hide_banner", "-loglevel", "error",
+                "-f", "mpegts",
+                "-flags", "low_delay", "-probesize", "4096", "-analyzeduration", "0",
+                "-fflags", "+nobuffer", "-max_delay", "0",
+                "-i", "pipe:0",
+                "-vn", "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "2",
+                "-f", "s16le", "pipe:1",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| format!("启动 ffmpeg 失败: {e}"))?;
+
+        let stdin = child.stdin.take().ok_or("ffmpeg stdin 不可用")?;
+        let mut stdout = child.stdout.take().ok_or("ffmpeg stdout 不可用")?;
+        let mut stderr = child.stderr.take().ok_or("ffmpeg stderr 不可用")?;
+
+        let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        let _ = std::fs::create_dir_all("/data");
+        let wav_path = PathBuf::from(format!("/data/capture-{epoch_ms}.wav"));
+        let mut wav = File::create(&wav_path).map_err(|e| format!("创建 WAV 失败: {e}"))?;
+        wav.write_all(&[0u8; 44]).map_err(|e| e.to_string())?;
+        log::info!("MiPlay PCM 捕获文件: {}", wav_path.display());
+
+        // P4 音频输出：解码后的 48k PCM 通过 channel 交给纯 Rust AP2 发送任务
+        // （进程内重采样 44.1k + 假 FairPlay 加密 + UDP）。未设置 MIAIR_AP2_TARGET
+        // 时只落 WAV（P3 行为不变）。
+        // 队列必须有界：无界 channel 会把上游突发全部堆起来，按 43.07 帧/s
+        // 实时消化，形成几秒固定延迟。AP2 任务会排空队列并只保留最新一段。
+        let mut ap2_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>> = None;
+        let mut ap2_task: Option<tokio::task::JoinHandle<()>> = None;
+        if let Some(target) = ap2_target {
+            let target = target.to_string();
+            let task_target = target.clone();
+            let task_name = speaker_name.to_string();
+            let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(AP2_QUEUE_CAPACITY);
+            ap2_tx = Some(tx);
+            // `auto://host:port` → 每次实测选协议；`classic://` → RAOP；其余 → 纯 Rust AP2。
+            if let Some(rest) = target.strip_prefix("auto://") {
+                let auto_target = rest.to_string();
+                let log_target = auto_target.clone();
+                ap2_task = Some(tokio::spawn(async move {
+                    if let Err(e) = crate::audio::run_auto_output(&auto_target, &task_name, rx).await {
+                        log::warn!("自动协议输出结束: {e}");
+                    }
+                }));
+                log::info!("MiPlay 自动协议输出（先实测）→ {log_target}");
+            } else if let Some(rest) = target.strip_prefix("classic://") {
+                let classic_target = rest.to_string();
+                ap2_task = Some(tokio::spawn(async move {
+                    if let Err(e) = crate::audio::run_classic_output(&classic_target, rx, false).await {
+                        log::warn!("classic RAOP 输出结束: {e}");
+                    }
+                }));
+                log::info!("MiPlay classic RAOP 输出已启动 → {rest}");
+            } else if let Some(rest) = target.strip_prefix("ap2://") {
+                let ap2_target = rest.to_string();
+                ap2_task = Some(tokio::spawn(async move {
+                    if let Err(e) = crate::audio::run_ap2_output(&ap2_target, &task_name, rx).await {
+                        log::warn!("AP2 纯 Rust 输出结束: {e}");
+                    }
+                }));
+                log::info!("MiPlay AP2 音频输出(纯 Rust)已启动 → {rest}");
+            } else {
+                ap2_task = Some(tokio::spawn(async move {
+                    if let Err(e) = crate::audio::run_ap2_output(&task_target, &task_name, rx).await {
+                        log::warn!("AP2 纯 Rust 输出结束: {e}");
+                    }
+                }));
+                log::info!("MiPlay AP2 音频输出(纯 Rust)已启动 → {target}");
+            }
+        }
+
+        let first_input_shared = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let task_first_input = first_input_shared.clone();
+        let pcm_task = tokio::spawn(async move {
+            let mut ap2_tx = ap2_tx;
+            let mut buf = vec![0u8; PCM_READ_SIZE];
+            let mut first_pcm: Option<Instant> = None;
+            let mut audible_reported = false;
+            let mut data_bytes: u32 = 0;
+            let task_start = Instant::now();
+            loop {
+                match stdout.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let chunk = &buf[..n];
+                        let input_start = {
+                            let guard = task_first_input.lock().ok();
+                            guard.and_then(|g| *g).unwrap_or(task_start)
+                        };
+                        if first_pcm.is_none() {
+                            first_pcm = Some(Instant::now());
+                            log::info!(
+                                "MiPlay FFmpeg 首个 PCM: MPEG-TS 输入后 {}ms",
+                                input_start.elapsed().as_millis()
+                            );
+                        }
+                        if !audible_reported {
+                            let peak = peak_of_pcm(chunk);
+                            if peak >= 128 {
+                                audible_reported = true;
+                                crate::web::report_peak(peak);
+                                crate::web::emit(
+                                    "success",
+                                    "检测到非静音 PCM",
+                                    &format!("输入后 {}ms，peak={}", input_start.elapsed().as_millis(), peak),
+                                );
+                                log::info!(
+                                    "MiPlay 检测到非静音 PCM: 输入后 {}ms, peak={}",
+                                    input_start.elapsed().as_millis(),
+                                    peak
+                                );
+                            }
+                        }
+                        // 「停止捕获」只影响落盘，音频转发不受影响
+                        if crate::web::capture_enabled() && wav.write_all(chunk).is_ok() {
+                            data_bytes = data_bytes.saturating_add(n as u32);
+                        }
+                        if let Some(tx) = ap2_tx.as_ref() {
+                            match tx.try_send(chunk.to_vec()) {
+                                Ok(()) => {}
+                                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                    log::warn!("AP2 输出任务已结束，停止音频转发");
+                                    ap2_tx = None;
+                                }
+                                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                    // 接收端按实时节奏播放，队列已满说明上游突发；
+                                    // 丢弃新块由 AP2 任务排空旧块并快进，绝不阻塞解码链路。
+                                    FULL_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // drop sender → AP2 任务收到 EOF 后发 TEARDOWN 并收尾
+            drop(ap2_tx.take());
+            let _ = write_wav_header(&mut wav, data_bytes);
+            log::info!("MiPlay PCM 捕获收尾: {}B 音频数据", data_bytes);
+        });
+
+        let _ = tokio::spawn(async move {
+            let mut sink = Vec::new();
+            let _ = stderr.read_to_end(&mut sink).await;
+            if !sink.is_empty() {
+                log::warn!("ffmpeg stderr: {}", String::from_utf8_lossy(&sink[..sink.len().min(1000)]));
+            }
+        });
+
+        Ok(Self {
+            stdin: Some(stdin),
+            child,
+            pcm_task: Some(pcm_task),
+            ap2_task,
+            wav_path,
+            first_input: first_input_shared,
+            ts_probe,
+        })
+    }
+
+    pub async fn write_ts(&mut self, decrypted: &[u8], raw: &[u8]) -> MediaResult<()> {
+        validate_transport_stream(decrypted)?;
+        if self.ts_probe {
+            probe_append("/data/ts_probe_raw.bin", raw);
+            probe_append("/data/ts_probe.bin", decrypted);
+        }
+        if let Ok(mut guard) = self.first_input.lock() {
+            if guard.is_none() {
+                *guard = Some(Instant::now());
+            }
+        }
+        let stdin = self.stdin.as_mut().ok_or("ffmpeg stdin 已关闭")?;
+        stdin.write_all(decrypted).await.map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn stop(mut self) -> MediaResult<()> {
+        // 关闭 stdin 让 ffmpeg 收尾并退出。
+        drop(self.stdin.take());
+        let status = self.child.wait().await.map_err(|e| e.to_string())?;
+        if let Some(task) = self.pcm_task.take() {
+            let _ = task.await;
+        }
+        if let Some(task) = self.ap2_task.take() {
+            match tokio::time::timeout(Duration::from_secs(8), task).await {
+                Ok(_) => log::info!("MiPlay AP2 纯 Rust 输出任务已结束"),
+                Err(_) => log::warn!("MiPlay AP2 输出任务收尾超时"),
+            }
+        }
+        if !status.success() {
+            return Err(format!("ffmpeg 退出码 {status}"));
+        }
+        Ok(())
+    }
+}
