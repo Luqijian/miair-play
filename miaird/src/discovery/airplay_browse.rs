@@ -10,11 +10,11 @@
 
 use std::net::Ipv4Addr;
 use std::sync::{Arc, RwLock, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::Notify;
 
-use crate::discovery::airplay_names::{browse_all, DiscoveredSpeaker};
+use crate::discovery::airplay_names::browse_all;
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct SeenSpeaker {
