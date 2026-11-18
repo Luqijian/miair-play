@@ -327,7 +327,10 @@ fn reject_private_host(host: &str) -> Result<(), String> {
                 v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
             }
             std::net::IpAddr::V6(v6) => {
-                v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local()
+                // is_unique_local() 在 rust 1.83 仍 unstable，手写判断（fc00::/7）
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
             }
         };
         if blocked {
