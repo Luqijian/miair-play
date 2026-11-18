@@ -296,7 +296,51 @@ fn sniff_mime(bytes: &[u8]) -> String {
     }
 }
 
+/// SSRF 加固（S1-10）：校验 http 封面 URL 的目标主机。
+/// - 拒绝回环（127.0.0.0/8、::1）、链路本地（169.254.0.0/16）、私网
+///   （10/8、172.16/12、192.168/16）——除非设置 MIAIR_ARTWORK_ALLOW_PRIVATE=1
+///   （默认拒绝；典型封面是用户手动填的公网 URL）。
+/// - data: 来源不经过此处（fetch 分支直解 base64）。
+/// - 同时供 `GET /api/artwork`（手机推送）与 `POST /api/artwork`（手动指定）
+///   复用：校验在 http_get 内统一执行。
+fn reject_private_host(host: &str) -> Result<(), String> {
+    let allow_private = std::env::var("MIAIR_ARTWORK_ALLOW_PRIVATE")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    if allow_private {
+        return Ok(());
+    }
+    // 先尝试 IP 字面量；域名再解析，任一解析结果落在受限网段即拒绝。
+    let mut addrs: Vec<std::net::IpAddr> = Vec::new();
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        addrs.push(ip);
+    } else {
+        let probe = format!("{host}:0");
+        match std::net::ToSocketAddrs::to_socket_addrs(probe.as_str()) {
+            Ok(iter) => addrs.extend(iter.map(|s| s.ip())),
+            Err(_) => return Err(format!("无法解析封面主机 {host}")),
+        }
+    }
+    for ip in &addrs {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.is_unspecified() || v6.is_unique_local()
+            }
+        };
+        if blocked {
+            return Err(format!("封面地址 {host} 指向内网/回环，已拒绝 (SSRF 防护)"));
+        }
+    }
+    Ok(())
+}
+
 /// 最小 HTTP/1.1 GET（只支持 http://，手机侧封面服务都是明文）。
+///
+/// 注意：本实现**不跟随重定向**（自写 TCP，3xx 直接按「非 200」报错处理），
+/// 这同时是 SSRF 防护的一部分——重定向无法把请求带去未校验的内网地址。
 async fn http_get(url: &str) -> Result<(Vec<u8>, String), String> {
     let (host_port, path) = match url.split_once('/') {
         Some((host, rest)) => (host, format!("/{rest}")),
@@ -306,6 +350,7 @@ async fn http_get(url: &str) -> Result<(Vec<u8>, String), String> {
         Some((h, p)) => (h.to_string(), p.parse::<u16>().map_err(|_| "端口非法")?),
         None => (host_port.to_string(), 80),
     };
+    reject_private_host(&host)?;
     let mut stream = tokio::time::timeout(Duration::from_secs(4), TcpStream::connect((host.as_str(), port)))
         .await
         .map_err(|_| "连接封面服务超时")?
@@ -493,5 +538,16 @@ mod tests {
     #[test]
     fn rejects_non_base64_payload() {
         assert!(decode_base64("不是 base64!!").is_err());
+    }
+
+    #[test]
+    fn ssrf_guard_rejects_private_targets() {
+        assert!(reject_private_host("127.0.0.1").is_err());
+        assert!(reject_private_host("10.0.0.5").is_err());
+        assert!(reject_private_host("172.16.1.1").is_err());
+        assert!(reject_private_host("192.168.1.1").is_err());
+        assert!(reject_private_host("169.254.169.254").is_err());
+        assert!(reject_private_host("::1").is_err());
+        assert!(reject_private_host("0.0.0.0").is_err());
     }
 }

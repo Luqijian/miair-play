@@ -4,24 +4,58 @@
 //! P3：OPEN 时启动 WFD（三条 TCP 回连 + RTSP/媒体），首个媒体帧经
 //! `media_started()` 回传 NOTIFY，手机才会把「连接中」变为已连接/播放中。
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rand::Rng;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 use super::control::LegacyReceiverSession;
 use super::protocol::{Command, CommandFrameBuffer};
 use super::wfd::{run_wfd, WfdConfig};
 use crate::identity::SpeakerIdentity;
 
+/// 每实例并发控制会话上限（S1-06）：超限新连接直接关闭。
+const MAX_CONTROL_SESSIONS: usize = 4;
+/// 控制连接空闲超时：认证后连续 15 分钟无完整帧即断开。
+const CONTROL_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+/// 子任务登记表（S1-09）：stop() 时 abort 全部登记的任务（含运行中的 WFD 树）。
+#[derive(Default)]
+pub struct TaskRegistry {
+    handles: Mutex<Vec<tokio::task::AbortHandle>>,
+}
+
+impl TaskRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register(&self, handle: &tokio::task::JoinHandle<()>) {
+        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        handles.retain(|h| !h.is_finished());
+        handles.push(handle.abort_handle());
+    }
+
+    /// abort 全部仍在运行的任务（幂等）。
+    pub fn abort_all(&self) {
+        let mut handles = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        for handle in handles.drain(..) {
+            handle.abort();
+        }
+    }
+}
+
 pub struct MiplayTcpReceiver {
     listener: Arc<TcpListener>,
     identity: Arc<SpeakerIdentity>,
     port: u16,
     ap2_target: Option<String>,
+    sessions: Arc<Semaphore>,
+    /// 本实例全部控制会话/子任务的 abort 登记（instance.stop 用）。
+    registry: Arc<TaskRegistry>,
 }
 
 impl MiplayTcpReceiver {
@@ -32,7 +66,19 @@ impl MiplayTcpReceiver {
     ) -> std::io::Result<Self> {
         let listener = Arc::new(TcpListener::bind((identity.address.as_str(), port)).await?);
         log::info!("MiPlay TCP 控制接收器已启动: {}:{}", identity.address, port);
-        Ok(Self { listener, identity, port, ap2_target })
+        Ok(Self {
+            listener,
+            identity,
+            port,
+            ap2_target,
+            sessions: Arc::new(Semaphore::new(MAX_CONTROL_SESSIONS)),
+            registry: Arc::new(TaskRegistry::new()),
+        })
+    }
+
+    /// S1-09：本实例子任务登记表（stop_instance 时 abort 全部）。
+    pub fn registry(&self) -> Arc<TaskRegistry> {
+        self.registry.clone()
     }
 
     pub fn spawn(&self) -> tokio::task::JoinHandle<()> {
@@ -40,17 +86,27 @@ impl MiplayTcpReceiver {
         let identity = self.identity.clone();
         let port = self.port;
         let ap2_target = self.ap2_target.clone();
+        let sessions = self.sessions.clone();
+        let registry = self.registry.clone();
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, peer)) => {
+                        // S1-06：并发控制会话上限 4，超限直接关新连接。
+                        let Ok(permit) = sessions.clone().try_acquire_owned() else {
+                            log::info!("MiPlay 控制连接超上限，拒绝 {peer}");
+                            continue;
+                        };
                         let identity = identity.clone();
                         let ap2_target = ap2_target.clone();
-                        tokio::spawn(async move {
-                            if let Err(e) = handle_control(stream, identity, port, ap2_target).await {
+                        let session_registry = Arc::clone(&registry);
+                        let handle = tokio::spawn(async move {
+                            let _permit = permit; // 连接结束归还名额
+                            if let Err(e) = handle_control(stream, identity, port, ap2_target, &session_registry).await {
                                 log::debug!("MiPlay 控制连接结束 {peer}: {e}");
                             }
                         });
+                        registry.register(&handle);
                     }
                     Err(e) => {
                         log::warn!("MiPlay TCP accept 失败: {e}");
@@ -61,8 +117,9 @@ impl MiplayTcpReceiver {
         })
     }
 
-    pub async fn stop(self) {
+    pub fn stop(self) {
         drop(self.listener);
+        self.registry.abort_all();
     }
 }
 
@@ -83,6 +140,7 @@ async fn handle_control(
     identity: Arc<SpeakerIdentity>,
     port: u16,
     ap2_target: Option<String>,
+    registry: &TaskRegistry,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let peer = stream.peer_addr()?;
     let local = (identity.address.clone(), port);
@@ -116,14 +174,16 @@ async fn handle_control(
     let mut wfd: Option<tokio::task::JoinHandle<()>> = None;
     let mut decoder = CommandFrameBuffer::default();
     let mut buf = vec![0u8; 16 * 1024];
-    let deadline = Instant::now() + Duration::from_secs(15);
+    // 认证前握手 15s 上限；认证后 S1-06 空闲超时 15 分钟（每读到完整帧重置）。
+    let handshake_deadline = Instant::now() + Duration::from_secs(15);
+    let mut idle_deadline = Instant::now() + CONTROL_IDLE_TIMEOUT;
 
     let outcome: Result<(), Box<dyn std::error::Error + Send + Sync>> = {
         let wfd_slot = &mut wfd;
         async {
             loop {
                 let event = if !session.authenticated {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let remaining = handshake_deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         return Err("handshake timeout".into());
                     }
@@ -139,9 +199,24 @@ async fn handle_control(
                         Err(_) => return Err("handshake timeout".into()),
                     }
                 } else {
-                    tokio::select! {
-                        r = rd.read(&mut buf) => LoopEvent::Data(r),
-                        _ = media_rx.recv() => LoopEvent::MediaStarted,
+                    // S1-06：空闲超时——select 读与 sleep，任何完整帧到达即重置 deadline。
+                    let remaining = idle_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err("control session idle timeout (15m)".into());
+                    }
+                    match tokio::time::timeout(remaining, async {
+                        tokio::select! {
+                            r = rd.read(&mut buf) => LoopEvent::Data(r),
+                            _ = media_rx.recv() => LoopEvent::MediaStarted,
+                        }
+                    })
+                    .await
+                    {
+                        Ok(event) => event,
+                        Err(_) => {
+                            log::info!("MiPlay 控制连接空闲超时（15 分钟无完整帧）");
+                            return Err("control session idle timeout (15m)".into());
+                        }
                     }
                 };
 
@@ -156,6 +231,10 @@ async fn handle_control(
                     LoopEvent::Data(Ok(0)) => break,
                     LoopEvent::Data(Ok(n)) => {
                         let frames = decoder.feed(&buf[..n])?;
+                        if !frames.is_empty() {
+                            // S1-06：读到任何完整帧（心跳/业务命令都在内）即重置空闲计时。
+                            idle_deadline = Instant::now() + CONTROL_IDLE_TIMEOUT;
+                        }
                         for frame in frames {
                             let frame_result = session.process(&frame);
                             if frame.command != Command::Heartbeat as u16
@@ -222,11 +301,14 @@ async fn handle_control(
                                     speaker_name: identity.display_name.clone(),
                                 };
                                 let tx = media_tx.clone();
-                                *wfd_slot = Some(tokio::spawn(async move {
+                                let handle = tokio::spawn(async move {
                                     if let Err(e) = run_wfd(cfg, tx).await {
                                         log::warn!("MiPlay WFD 会话结束: {e}");
                                     }
-                                }));
+                                });
+                                // S1-09：WFD 会话任务树登记，实例 stop 时可整树 abort。
+                                registry.register(&handle);
+                                *wfd_slot = Some(handle);
                             }
                         }
                     }

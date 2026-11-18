@@ -29,6 +29,8 @@ struct RunningInstance {
     lyra: LyraMptServer,
     lan: Lan5355Responder,
     handles: Vec<JoinHandle<()>>,
+    /// S1-09：控制会话/WFD 子任务登记表，stop 时整树 abort。
+    tasks: Option<Arc<crate::miplay::tcp::TaskRegistry>>,
 }
 
 static MANAGER: OnceLock<Manager> = OnceLock::new();
@@ -145,23 +147,48 @@ impl Manager {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         let mac = vec![0x02u8, 0x1D, 0xA9, 0x50, generation, last_octet];
-        let identity = Arc::new(SpeakerIdentity::new(mac, &config.name, &config.address));
+        // S1-15：id_hash 不再每进程随机——从 /data/identity.json 复用或首次
+        // 固化（旧设备零操作迁移；uuid 本身是 v5 确定性值）。
+        let mut identity_struct = SpeakerIdentity::new(mac, &config.name, &config.address);
+        identity_struct.id_hash = crate::identity::persistent_id_hash(
+            &identity_struct.device_id(),
+            &identity_struct.device_uuid(),
+        );
+        let identity = Arc::new(identity_struct);
 
         let mut lyra = LyraMptServer::start(identity.clone(), config.port)
             .await
             .map_err(|e| e.to_string())?;
         lyra.spawn();
-        let mut lan = Lan5355Responder::start(identity.clone())
-            .await
-            .map_err(|e| e.to_string())?;
+        // S1-09 失败回滚：任一步启动失败，先回收已启动的部分再返回（重试
+        // 队列下一轮重新拉起，避免半启动实例占着端口）。
+        // 先把非 Send 的 Box<dyn StdError> 转成 String，避免它跨 await 存活。
+        let lan_start =
+            Lan5355Responder::start(identity.clone()).await.map_err(|e| e.to_string());
+        let mut lan = match lan_start {
+            Ok(l) => l,
+            Err(msg) => {
+                let _ = lyra.stop().await;
+                return Err(msg);
+            }
+        };
         lan.spawn();
-        let tcp = MiplayTcpReceiver::start(
+        let tcp_res = MiplayTcpReceiver::start(
             identity.clone(),
             config.port,
             config.ap2_target.clone(),
         )
-        .await
-        .map_err(|e| e.to_string())?;
+        .await;
+        let tcp = match tcp_res {
+            Ok(t) => t,
+            Err(_) => {
+                let _ = lyra.stop().await;
+                let _ = lan.stop().await;
+                return Err("MiPlay TCP 启动失败".into());
+            }
+        };
+        // S1-09：先取登记表再 spawn——spawn 后任一步失败都能整树回滚。
+        let tcp_tasks = tcp.registry();
         let tcp_handle = tcp.spawn();
         let mut handles = vec![tcp_handle];
         // 目标名透传刷新循环（AP2/Classic 同样适用；缓存命中时开销为零）
@@ -196,7 +223,7 @@ impl Manager {
         );
         self.instances.lock().map_err(|_| "实例表锁损坏")?.insert(
             config.address.clone(),
-            RunningInstance { config, lyra, lan, handles },
+            RunningInstance { config, lyra, lan, handles, tasks: Some(tcp_tasks) },
         );
         Ok(())
     }
@@ -212,6 +239,11 @@ impl Manager {
         let _ = running.lan.stop().await;
         for handle in &running.handles {
             handle.abort();
+        }
+        // S1-09：控制会话/WFD 任务树整树 abort（abort 接收循环不会波及
+        // 已 spawn 的连接/媒体任务，必须显式收敛）。
+        if let Some(tasks) = running.tasks.take() {
+            tasks.abort_all();
         }
         lan5355::unregister_announcer(key);
         log::info!("虚拟音箱已下线: {} @ {}", running.config.name, key);
@@ -252,11 +284,31 @@ fn sync_state_configs(configs: Vec<InstanceConfig>) {
     }
 }
 
-/// 目标串里剥出 host（去掉 classic:// / ap2:// 前缀与端口）。
+/// 目标串里剥出 host（去掉 classic:// / ap2:// / auto:// 前缀与端口）。
+/// S2-11：补 auto:// 剥离（自动模式保存的目标串可能带该前缀）。
 fn host_of(spec: &str) -> String {
-    spec.trim_start_matches("classic://")
+    let stripped = spec
+        .trim_start_matches("classic://")
         .trim_start_matches("ap2://")
+        .trim_start_matches("auto://");
+    stripped
         .rsplit_once(':')
         .map(|(h, _)| h.to_string())
-        .unwrap_or_else(|| spec.to_string())
+        .unwrap_or_else(|| stripped.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_of;
+
+    // S2-11：四态前缀覆盖（auto / ap2 / classic / 无前缀）。
+    #[test]
+    fn host_of_strips_all_prefixes() {
+        assert_eq!(host_of("auto://192.168.1.5:7000"), "192.168.1.5");
+        assert_eq!(host_of("ap2://192.168.1.5:7000"), "192.168.1.5");
+        assert_eq!(host_of("classic://192.168.1.5:7000"), "192.168.1.5");
+        assert_eq!(host_of("192.168.1.5:7000"), "192.168.1.5");
+        // 无端口：整串即 host
+        assert_eq!(host_of("auto://speaker.local"), "speaker.local");
+    }
 }

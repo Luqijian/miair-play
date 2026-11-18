@@ -65,9 +65,15 @@ pub async fn run_wfd(cfg: WfdConfig, media_signal: mpsc::UnboundedSender<()>) ->
     log::info!("WFD MultiPort: image_port={image_port} multi_port={media_port}");
 
     let (ready_tx, ready_rx) = oneshot::channel::<Result<(), String>>();
+    // S1-07：JoinSet::spawn 返回 AbortHandle（不可 await），RTSP 结束信号走
+    // oneshot 通知媒体循环收尾。
+    let (rtsp_done_tx, mut rtsp_done_rx) = oneshot::channel::<()>();
     let source_address = cfg.source_host.clone();
     let auth_key = cfg.auth_key.clone();
-    let rtsp_task = tokio::spawn(async move {
+    // S1-07：全部子任务收敛进一个 JoinSet——任何退出路径（握手失败、RTSP
+    // 结束、媒体结束）统一 abort_all，不留泄漏的 drain/控制任务。
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(async move {
         let mut session = ReceiverRtspSession::new(
             source_address,
             auth_key,
@@ -137,9 +143,10 @@ pub async fn run_wfd(cfg: WfdConfig, media_signal: mpsc::UnboundedSender<()>) ->
         if let Some(tx) = ready_tx.take() {
             let _ = tx.send(Err(failure.unwrap_or_else(|| "RTSP 会话提前结束".into())));
         }
+        let _ = rtsp_done_tx.send(());
     });
 
-    match tokio::time::timeout(Duration::from_secs(8), ready_rx).await {
+    let handshake = match tokio::time::timeout(Duration::from_secs(8), ready_rx).await {
         Ok(Ok(Ok(()))) => {
             log::info!("WFD RTSP 握手完成，会话 READY");
             crate::web::emit(
@@ -147,82 +154,102 @@ pub async fn run_wfd(cfg: WfdConfig, media_signal: mpsc::UnboundedSender<()>) ->
                 "WFD RTSP 握手完成",
                 &format!("三条 TCP 回连 {}，SETUP MultiPort 就绪", cfg.source_host),
             );
+            Ok(())
         }
-        Ok(Ok(Err(e))) => return Err(format!("WFD RTSP 握手失败: {e}")),
-        Ok(Err(_)) => return Err("WFD RTSP ready channel 意外关闭".into()),
-        Err(_) => return Err("WFD RTSP 握手超时（8s）".into()),
-    }
-
-    // image socket 只收垃圾数据；不读会塞满 TCP 缓冲导致手机阻塞。
-    let image_drain = tokio::spawn(async move {
-        let (mut rd, _wr) = tokio::io::split(image_stream);
-        let mut buf = vec![0u8; 64 * 1024];
-        while let Ok(n) = rd.read(&mut buf).await {
-            if n == 0 {
-                break;
-            }
-        }
-    });
-
-    let mut decoder =
-        FfmpegDecoder::start(&cfg.ffmpeg, cfg.ts_probe, cfg.ap2_target.as_deref(), &cfg.speaker_name).await?;
-    let mut decryptor = TsDecryptor::new(cfg.stream_key.clone(), cfg.stream_iv.clone());
-    let mut media_buffer = MediaFrameBuffer::new();
-    let (mut media_read, _media_write) = tokio::io::split(media_stream);
-    let mut buf = vec![0u8; 32 * 1024];
-    let mut first_media = true;
-    let mut rtsp_task = rtsp_task;
-
-    let outcome: Result<(), String> = 'media: loop {
-        tokio::select! {
-            read = media_read.read(&mut buf) => {
-                let n = match read {
-                    Ok(0) => break 'media Ok(()),
-                    Ok(n) => n,
-                    Err(e) => break 'media Err(format!("media socket 读取失败: {e}")),
-                };
-                let frames = match media_buffer.feed(&buf[..n]) {
-                    Ok(f) => f,
-                    Err(e) => break 'media Err(format!("媒体交错帧解析失败: {e}")),
-                };
-                for frame in frames {
-                    let ts = match decode_rtp_mpegts(&frame) {
-                        Ok(ts) => ts,
-                        Err(e) => break 'media Err(format!("RTP/TS 解析失败: {e}")),
-                    };
-                    let decrypted = match decryptor.decrypt(&ts) {
-                        Ok(d) => d,
-                        Err(e) => break 'media Err(format!("PES 解密失败: {e}")),
-                    };
-                    if let Err(e) = decoder.write_ts(&decrypted, &ts).await {
-                        break 'media Err(e);
-                    }
-                    if first_media {
-                        first_media = false;
-                        log::info!(
-                            "MiPlay WFD 首个媒体帧: {}B TS，解密统计 {:?}",
-                            ts.len(),
-                            decryptor.stats
-                        );
-                        let _ = media_signal.send(());
-                    }
-                }
-            }
-            _ = &mut rtsp_task => {
-                log::info!("WFD RTSP 控制任务结束，媒体会话收尾");
-                break 'media Ok(());
-            }
-        }
+        Ok(Ok(Err(e))) => Err(format!("WFD RTSP 握手失败: {e}")),
+        Ok(Err(_)) => Err("WFD RTSP ready channel 意外关闭".into()),
+        Err(_) => Err("WFD RTSP 握手超时（8s）".into()),
     };
 
-    let stop_result = decoder.stop().await;
-    image_drain.abort();
-    rtsp_task.abort();
-    log::info!(
-        "MiPlay WFD 会话结束: 解密统计 {:?}, 捕获 {}",
-        decryptor.stats,
-        "/data"
-    );
-    outcome?;
-    stop_result
+    let mut outcome: Result<(), String> = handshake;
+    if outcome.is_ok() {
+        // image socket 只收垃圾数据；不读会塞满 TCP 缓冲导致手机阻塞。
+        tasks.spawn(async move {
+            let (mut rd, _wr) = tokio::io::split(image_stream);
+            let mut buf = vec![0u8; 64 * 1024];
+            while let Ok(n) = rd.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+
+        let decoder_start =
+            FfmpegDecoder::start(&cfg.ffmpeg, cfg.ts_probe, cfg.ap2_target.as_deref(), &cfg.speaker_name).await;
+        let mut decoder = match decoder_start {
+            Ok(d) => d,
+            Err(e) => {
+                outcome = Err(e);
+                decoder_cleanup(&mut tasks).await;
+                return outcome;
+            }
+        };
+        if outcome.is_ok() {
+            let mut decryptor = TsDecryptor::new(cfg.stream_key.clone(), cfg.stream_iv.clone());
+            let mut media_buffer = MediaFrameBuffer::new();
+            let (mut media_read, _media_write) = tokio::io::split(media_stream);
+            let mut buf = vec![0u8; 32 * 1024];
+            let mut first_media = true;
+
+            outcome = 'media: loop {
+                tokio::select! {
+                    read = media_read.read(&mut buf) => {
+                        let n = match read {
+                            Ok(0) => break 'media Ok(()),
+                            Ok(n) => n,
+                            Err(e) => break 'media Err(format!("media socket 读取失败: {e}")),
+                        };
+                        let frames = match media_buffer.feed(&buf[..n]) {
+                            Ok(f) => f,
+                            Err(e) => break 'media Err(format!("媒体交错帧解析失败: {e}")),
+                        };
+                        for frame in frames {
+                            let ts = match decode_rtp_mpegts(&frame) {
+                                Ok(ts) => ts,
+                                Err(e) => break 'media Err(format!("RTP/TS 解析失败: {e}")),
+                            };
+                            let decrypted = match decryptor.decrypt(&ts) {
+                                Ok(d) => d,
+                                Err(e) => break 'media Err(format!("PES 解密失败: {e}")),
+                            };
+                            if let Err(e) = decoder.write_ts(&decrypted, &ts).await {
+                                break 'media Err(e);
+                            }
+                            if first_media {
+                                first_media = false;
+                                log::info!(
+                                    "MiPlay WFD 首个媒体帧: {}B TS，解密统计 {:?}",
+                                    ts.len(),
+                                    decryptor.stats
+                                );
+                                let _ = media_signal.send(());
+                            }
+                        }
+                    }
+                    _ = &mut rtsp_done_rx => {
+                        log::info!("WFD RTSP 控制任务结束，媒体会话收尾");
+                        break 'media Ok(());
+                    }
+                }
+            };
+            log::info!(
+                "MiPlay WFD 会话结束: 解密统计 {:?}, 捕获 /data",
+                decryptor.stats
+            );
+            let stop_result = decoder.stop().await;
+            if outcome.is_ok() {
+                outcome = stop_result;
+            }
+        }
+    }
+
+    // S1-07：统一收敛（RTSP 控制 + image drain），失败原因已在各分支记录。
+    decoder_cleanup(&mut tasks).await;
+    outcome
+}
+
+/// abort 全部 WFD 子任务并等待退出（幂等，只清一次）。
+async fn decoder_cleanup(tasks: &mut tokio::task::JoinSet<()>) {
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
 }

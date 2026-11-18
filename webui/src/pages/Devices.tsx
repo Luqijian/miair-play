@@ -11,6 +11,24 @@ import { getDevices, saveDevices, type Device } from "../data/api";
  * - 只允许三项操作：启用/停用、协议版本、重命名。名称留空即透传发现到的设备名。
  * - 勾选与下拉立即生效；重命名 600ms 防抖后自动保存（无保存按钮）。
  */
+
+/** 底层 mode/protocolHint 值 → 用户可读标注（S1-01 诚实标注；底层值不变）。 */
+function modeLabel(raw: string): string {
+  switch (raw) {
+    case "ap2":
+    case "airplay2":
+    case "airplay2+raop":
+      return "AP2 兼容 (experimental)";
+    case "classic":
+    case "airplay1":
+      return "Classic RAOP";
+    case "aircast":
+      return "AirCast";
+    default:
+      return raw;
+  }
+}
+
 export default function Devices() {
   const [devices, setDevices] = useState<Device[]>([]);
   const [pool, setPool] = useState<{ base: string; count: number } | null>(null);
@@ -124,7 +142,7 @@ export default function Devices() {
                     className="rounded-xl border border-zinc-200 bg-white px-2 py-2 text-sm outline-none focus:border-brand dark:border-zinc-700 dark:bg-zinc-800"
                   >
                     <option value="auto">自动（每次实测）</option>
-                    <option value="ap2">AP2 直推</option>
+                    <option value="ap2">AP2 兼容 (experimental)</option>
                     <option value="classic">Classic RAOP</option>
                   </select>
                   <label className="flex items-center gap-1.5 text-xs text-zinc-500 dark:text-zinc-400">
@@ -148,7 +166,9 @@ export default function Devices() {
                     虚拟 IP {device.virtualIp || "待分配"}
                   </span>
                   {device.native ? <Badge tone="neutral">原生米联</Badge> : null}
-                  {device.protocolHint ? <Badge tone="brand">{device.protocolHint}</Badge> : null}
+                  {device.protocolHint ? (
+                    <Badge tone="brand">{modeLabel(device.protocolHint)}</Badge>
+                  ) : null}
                   <span className="font-mono">→ {device.target}</span>
                   {device.probe ? <span className="font-mono">{device.probe}</span> : null}
                   {device.renamed ? (

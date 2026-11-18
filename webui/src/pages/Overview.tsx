@@ -76,7 +76,9 @@ export default function Overview({ onNavigate }: { onNavigate?: (page: "diagnost
           <div>
             <div className="text-xs text-zinc-400">流信息</div>
             <div className="mt-0.5 font-medium">
-              PCM 44.1k · {nowPlaying.bitrateKbps}kbps · {nowPlaying.since} 起
+              PCM 44.1k ·{" "}
+              {nowPlaying.bitrateKbps != null ? `${nowPlaying.bitrateKbps}kbps` : "—"} ·{" "}
+              {nowPlaying.since} 起
             </div>
           </div>
         </div>

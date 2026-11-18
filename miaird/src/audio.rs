@@ -1,4 +1,7 @@
-//! P4：AirPlay2 假 FairPlay 音频发送端（纯 Rust，移植自 `ap2_sender.py`）。
+//! P4：AirPlay2 兼容音频发送端（纯 Rust，移植自 `ap2_sender.py`）。
+//!
+//! 注意：本模块走的不是 Apple 官方 FairPlay 授权通道，而是私有实现的
+//! AP2 兼容扩展（experimental）——仅对实现了同样扩展的接收端有效。
 //!
 //! RTSP(5000)：OPTIONS → POST /pair-verify ×2 → POST /fp-setup ×2 →
 //! ANNOUNCE → SETUP(ekey/eiv) → SETUP(streams) → RECORD；
@@ -246,7 +249,7 @@ pub struct Ap2Sender {
 }
 
 /// AP2 配对与 FairPlay 交换（probe 与正式投送共用）。
-/// 返回 pair-verify 的 ECDH 共享密钥；成功即证明对端接受 pair-verify + 假 FairPlay。
+/// 返回 pair-verify 的 ECDH 共享密钥；成功即证明对端接受 pair-verify + AP2 兼容扩展。
 async fn ap2_pair_verify_and_fp(rtsp: &mut Ap2Rtsp) -> Result<[u8; 32], String> {
         // pair-verify step 1：X25519 公钥 + Ed25519 公钥
         let mut secret_bytes = [0u8; 32];
@@ -785,7 +788,7 @@ pub async fn run_classic_output(
 // 依据成熟实现：
 // - RAOP(AirPlay 1)：OPTIONS → ANNOUNCE（ALAC/SDP）→ 视状态码判定；shairport-sync
 //   rtsp.c 对无 rsaaeskey 的 ANNOUNCE 按清流处理，真实设备可能要求加密(-e)。
-// - AirPlay 2：pair-verify（X25519+Ed25519）→ fp-setup（假 FairPlay 常量）；
+// - AirPlay 2：pair-verify（X25519+Ed25519）→ fp-setup（AP2 兼容扩展常量，私有实现）；
 //   真实 Apple 设备需要 pair-setup(SRP) + 真 FairPlay，本桥不支持，探测会失败。
 // ---------------------------------------------------------------------------
 
@@ -952,8 +955,8 @@ pub async fn decide_protocol(host: &str, port: u16) -> (String, ProbeReport, boo
     let ap2 = probe_ap2(host, port).await;
     match &ap2 {
         Ok(code) => {
-            log::info!("协议实测 {host}:{port}: ap2={code} → 使用 AP2（假 FairPlay）");
-            record_probe(&key, format!("ap2={code} → AP2 直推"));
+            log::info!("协议实测 {host}:{port}: ap2={code} → 使用 AP2 兼容通道（私有实现，仅对支持该扩展的接收端有效）");
+            record_probe(&key, format!("ap2={code} → AP2 兼容通道"));
             ("ap2".into(), ProbeReport { classic, ap2 }, false)
         }
         Err(e) => {

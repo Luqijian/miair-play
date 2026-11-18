@@ -130,17 +130,27 @@ fn push<T: Clone>(buffer: &Mutex<VecDeque<T>>, limit: usize, item: T) {
     }
 }
 
+/// 清理用户可控字符串（title/detail 等）：去掉 `\n\r\t` 之外的 C0 控制字符，
+/// 防止伪造多行日志（日志注入）。保留 \n\r\t 以便合法换行正常展示。
+fn sanitize_log_text(text: &str) -> String {
+    text.chars()
+        .filter(|&c| c == '\n' || c == '\r' || c == '\t' || !c.is_control())
+        .collect()
+}
+
 /// 在关键路径记录一条活动事件（同时进日志流）。
 pub fn emit(level: &str, title: &str, detail: &str) {
     let Some(app) = state() else { return };
+    let title = sanitize_log_text(title);
+    let detail = sanitize_log_text(detail);
     push(
         &app.events,
         MAX_EVENTS,
         EventEntry {
             time: clock(),
             level: level.to_string(),
-            title: title.to_string(),
-            detail: detail.to_string(),
+            title: title.clone(),
+            detail: detail.clone(),
         },
     );
     push(
@@ -157,6 +167,7 @@ pub fn emit(level: &str, title: &str, detail: &str) {
 
 pub fn push_log(level: &str, module: &str, message: &str) {
     let Some(app) = state() else { return };
+    let message = sanitize_log_text(message);
     push(
         &app.logs,
         MAX_LOGS,
@@ -164,7 +175,7 @@ pub fn push_log(level: &str, module: &str, message: &str) {
             time: clock(),
             level: level.to_uppercase(),
             module: module.to_string(),
-            message: message.to_string(),
+            message,
         },
     );
 }
@@ -450,7 +461,7 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
                 "name": c.name,
                 "address": c.address,
                 "port": c.port,
-                "online": true,
+                "online": app.sessions.load(Ordering::Relaxed) > 0,
                 "target": target,
                 // 目标带 classic:// 前缀 = Classic RAOP，其余按 AP2 直推
                 "mode": if target.starts_with("classic://") { "classic" } else { "ap2" },
@@ -459,6 +470,13 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
         })
         .collect();
 
+    // 发现快照的 (ip,port)→online：目标标注用真实发现状态，不再恒真。
+    let discovered_online: std::collections::HashSet<(String, u16)> =
+        crate::discovery::airplay_browse::snapshot()
+            .iter()
+            .filter(|d| d.online)
+            .map(|d| (d.ip.clone(), d.port))
+            .collect();
     let mut targets: Vec<Value> = Vec::new();
     for c in &configs {
         let Some(spec) = &c.ap2_target else { continue };
@@ -490,8 +508,10 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
             "port": port,
             "mode": mode,
             "label": label,
-            "online": true,
-            "latencyMs": 2,
+            // 真实在线状态 = mDNS 发现快照中该 host:port 当前在线
+            "online": discovered_online.contains(&(host.clone(), port)),
+            // 未实测 RTT，恒量 2ms 是假数据 → 置 null（前端显示 "—"）
+            "latencyMs": Value::Null,
         }));
     }
     if targets.is_empty() {
@@ -557,7 +577,8 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
         "elapsed": mmss(elapsed_secs),
         "duration": duration_text,
         "progress": progress,
-        "bitrateKbps": 1411,
+        // 未实测码率，恒量 1411kbps 是假数据 → 置 null（前端显示 "—"）
+        "bitrateKbps": Value::Null,
         "since": clock(),
         "sourceName": media.as_ref().map(|m| m.source_name.clone()).unwrap_or_default(),
         "coverUrl": cover_url,
@@ -618,17 +639,29 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
     }))
 }
 
+/// 真实健康检查：进程存活（handler 能执行即存活）+ Web 端口已绑定（进入
+/// handler 即意味着 listener 已 accept）+ 最近 PCM 活动时间（media_since 有
+/// 记录才给，没有返回 null——不再伪造恒真状态）。
 async fn health(State(app): State<Arc<AppState>>) -> Json<Value> {
     let count = app
         .configs
         .read()
         .map(|g| g.len())
         .unwrap_or(0);
+    let last_pcm_secs_ago = app
+        .media_since
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+        .map(|s| s.elapsed().as_secs());
     Json(json!({
         "ok": true,
         "version": crate::VERSION,
         "instances": count,
         "uptimeSeconds": app.started_at.elapsed().as_secs(),
+        // 最近一帧 PCM 距今秒数；从未收到 PCM 时为 null
+        "lastPcmSecondsAgo": last_pcm_secs_ago,
+        "sessions": app.sessions.load(Ordering::Relaxed),
     }))
 }
 
@@ -853,6 +886,53 @@ async fn put_settings(
     Json(json!({"ok": true, "restartRequired": restart_required, "settings": next}))
 }
 
+// 可选 Bearer token 鉴权（S1-10）：设置 MIAIR_WEB_TOKEN 后，除 /api/health
+// 与静态资源（/、/assets/*、favicon）外的所有 /api/* 请求需携带
+// `Authorization: Bearer <token>`；未设置时行为不变（仅限局域网使用）。
+fn web_token() -> Option<&'static str> {
+    static TOKEN: OnceLock<Option<String>> = OnceLock::new();
+    TOKEN
+        .get_or_init(|| {
+            std::env::var("MIAIR_WEB_TOKEN")
+                .ok()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+        })
+        .as_deref()
+}
+
+async fn auth_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some(expected) = web_token() else {
+        return next.run(req).await;
+    };
+    let path_ok = req
+        .uri()
+        .path()
+        .strip_prefix("/api/")
+        .map(|rest| {
+            // /api/health 保持免鉴权（供容器探活）
+            rest != "health" && !rest.is_empty()
+        })
+        .unwrap_or(false);
+    if !path_ok {
+        return next.run(req).await;
+    }
+    let supplied = req
+        .headers()
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(|v| v.trim());
+    if supplied == Some(expected) {
+        next.run(req).await
+    } else {
+        axum::http::StatusCode::UNAUTHORIZED.into_response()
+    }
+}
+
 pub async fn serve(app: Arc<AppState>, port: u16) -> Result<(), String> {
     let router = Router::new()
         .route("/api/dashboard", get(dashboard))
@@ -867,6 +947,7 @@ pub async fn serve(app: Arc<AppState>, port: u16) -> Result<(), String> {
         .route("/", get(index))
         .route("/assets/*path", get(asset))
         .fallback(get(index))
+        .layer(axum::middleware::from_fn(auth_middleware))
         .with_state(app);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port))
         .await

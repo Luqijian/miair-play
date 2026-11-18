@@ -15,7 +15,8 @@ use std::collections::HashMap;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use hkdf::Hkdf;
-use log::info;
+use log::{debug, info};
+use std::sync::OnceLock;
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use rand::RngCore;
 use serde_json::Value;
@@ -793,11 +794,21 @@ pub fn handle_payload(
             logical.message.as_ref().map(|m| m.len()).unwrap_or(0)
         );
         if logical.encrypted {
-            info!("lyra 解密 inner={}", hex_encode(&logical.inner));
-            info!(
-                "lyra 解密 message={}",
-                logical.message.as_ref().map(|m| hex_encode(m)).unwrap_or_default()
-            );
+            // S1-13：解密后的 inner/message 含密钥材料与认证载荷，默认只 debug!
+            // （默认日志级别不输出）；MIAIR_DEBUG_PAYLOAD=1 才完整输出。
+            if crate::lyra::server::debug_payload_enabled() {
+                info!("lyra 解密 inner={}", hex_encode(&logical.inner));
+                info!(
+                    "lyra 解密 message={}",
+                    logical.message.as_ref().map(|m| hex_encode(m)).unwrap_or_default()
+                );
+            } else {
+                debug!(
+                    "lyra 解密 inner={}B message={}B",
+                    logical.inner.len(),
+                    logical.message.as_ref().map(|m| m.len()).unwrap_or(0)
+                );
+            }
         }
         match logical.inner_type {
             LOGI_SYNC_INFO => {
@@ -878,18 +889,33 @@ pub fn handle_payload(
                     Ok(p) => p,
                     Err(_) => continue,
                 };
-                info!(
-                    "lyra 加密通道帧 channel_id={} 解密 {}B: {}",
-                    channel_id,
-                    plain.len(),
-                    hex_encode(&plain)
-                );
+                // S1-13：解密后的通道协商载荷默认 debug! 摘要；只有
+                // MIAIR_DEBUG_PAYLOAD=1 才完整输出（含 32B 控制密钥明文）。
+                if crate::lyra::server::debug_payload_enabled() {
+                    info!(
+                        "lyra 加密通道帧 channel_id={} 解密 {}B: {}",
+                        channel_id,
+                        plain.len(),
+                        hex_encode(&plain)
+                    );
+                } else {
+                    debug!(
+                        "lyra 加密通道帧 channel_id={} 解密 {}B",
+                        channel_id,
+                        plain.len()
+                    );
+                }
                 // negotiate 请求 protobuf：f4 = 32B 控制通道密钥
                 let req_body: &[u8] = if plain.len() > 16 { &plain[16..] } else { &[] };
                 if let Some(ctrl_key) = bytes_field(req_body, 4) {
                     if ctrl_key.len() == 32 {
                         state.control_key = Some(ctrl_key.clone());
-                        info!("lyra 控制通道密钥已保存 {}B", ctrl_key.len());
+                        // S1-13：密钥只给长度 + 前 4 字节 hex，绝不整段输出
+                        debug!(
+                            "lyra 控制通道密钥已保存 {}B[{}…]",
+                            ctrl_key.len(),
+                            hex_encode(&ctrl_key[..4])
+                        );
                     }
                 }
                 // neg_mode 只是诊断开关：0 关闭响应，其余值都回唯一正式响应

@@ -169,10 +169,24 @@ impl LegacyReceiverSession {
     }
 
     fn process_business(&mut self, frame: &CommandFrame) -> ControlResult {
+        // S1-02 容错：协议里未收录的命令号（固件/新 App 扩展）不再断连，
+        // 记 warn 后静默忽略（不回包）。已收录但无实现的命令见下方 match 尾部。
         let Some(cmd) = Command::from_u16(frame.command) else {
-            return ControlResult::stop(&format!("unsupported legacy command 0x{:04x}", frame.command));
+            log::warn!("忽略未知 MiPlay 命令 0x{:04x} seq={}", frame.command, frame.sequence);
+            return ControlResult::ok(vec![], "unknown command ignored");
         };
         match cmd {
+            Command::GetPosition => {
+                // 0x0010 GetPosition：手机查询播放进度。无进度源时回安全标量 0
+                // （\x00 + u32BE(0)，同 encode_scalar 格式），避免手机侧等待超时。
+                log::debug!("MiPlay GetPosition：无进度源，回 0");
+                self.ack(Command::GetPositionAck, frame.sequence, &encode_scalar(0))
+            }
+            Command::AddMirror => {
+                // 0x002E AddMirror：未实现多路镜像，回拒绝标量（同格式，值 0）。
+                log::info!("MiPlay AddMirror：未实现，回拒绝标量 0");
+                self.ack(Command::AddMirrorAck, frame.sequence, &encode_scalar(0))
+            }
             Command::GetDeviceInfo => self.get_device_info(frame),
             Command::SetLocalDeviceInfo => self.set_local_device_info(frame),
             Command::SourceCapabilityUpdate => ControlResult::ok(vec![], "source capability update observed"),
@@ -194,7 +208,16 @@ impl LegacyReceiverSession {
             Command::SetMirrorKey => self.set_mirror_key(frame),
             Command::SetPosition => self.set_position(frame),
             Command::SetMediaState => self.ack(Command::SetMediaStateAck, frame.sequence, b""),
-            _ => ControlResult::stop(&format!("unsupported legacy command 0x{:04x}", frame.command)),
+            // S1-02：其余已收录但无实现的命令（ACK 回显等）：记录后忽略，
+            // 不回包不断连。
+            _ => {
+                log::warn!(
+                    "忽略未实现 MiPlay 命令 0x{:04x} seq={}",
+                    frame.command,
+                    frame.sequence
+                );
+                ControlResult::ok(vec![], "unimplemented command ignored")
+            }
         }
     }
 
@@ -349,7 +372,13 @@ impl LegacyReceiverSession {
             ),
             (
                 "needLrc",
-                std::env::var("MIAIR_NEED_LRC").as_deref().unwrap_or("1"),
+                // S2-06：needLrc 默认 0（不声明歌词能力，避免手机下发歌词载荷
+                // 进未见过的字段）；显式 env MIAIR_NEED_LRC=1 才恢复声明 1。
+                if std::env::var("MIAIR_NEED_LRC").as_deref() == Ok("1") {
+                    "1"
+                } else {
+                    "0"
+                },
             ),
             ("needPos", "1"),
             ("romVersion", ""),
@@ -442,8 +471,10 @@ impl LegacyReceiverSession {
     }
 
     fn open(&mut self, frame: &CommandFrame) -> ControlResult {
+        // S1-02：Open 先于 setPlaySource 到达（部分手机 App 顺序不定）不再 stop
+        // 整条连接——warn 后放行，交由后续 SetPlaySource/SetMirrorKey 补齐状态。
         if !self.set_play_source_seen && self.safety.is_none() {
-            return ControlResult::stop("Open arrived before setPlaySource");
+            log::warn!("Open arrived before setPlaySource（放行继续，不终止连接）");
         }
         let request = match OpenDeviceRequest::parse(&frame.payload, self.safety.is_some()) {
             Ok(r) => r,
@@ -752,5 +783,74 @@ mod tests {
         // 4 字节整数按大端解析，不是当成 4 字符字符串
         assert_eq!(opack_scalar(&[0, 0, 0, 42]), Some("42".into()));
         assert_eq!(opack_scalar(&[]), None);
+    }
+
+    // S1-02：未知/未实现命令容错 + Open 前置放行。
+    fn authenticated_session() -> LegacyReceiverSession {
+        let challenge = b"123456789012".to_vec();
+        let mut session = LegacyReceiverSession::new(challenge.clone(), 0, None, None, "5A50D40F".into(), "2".into(), "Android TV".into())
+            .expect("session");
+        session.start().expect("start");
+        let ack = CommandFrame {
+            command: Command::LegacyChallengeAck as u16,
+            sequence: 0,
+            payload: legacy_challenge_response(&challenge),
+        };
+        let result = session.process(&ack);
+        assert!(result.accepted, "auth must pass: {}", result.reason);
+        session
+    }
+
+    #[test]
+    fn unknown_command_is_ignored_not_fatal() {
+        let mut session = authenticated_session();
+        let frame = CommandFrame { command: 0x0777, sequence: 42, payload: vec![1, 2, 3] };
+        let result = session.process(&frame);
+        assert!(result.accepted, "unknown command must not stop session: {}", result.reason);
+        assert!(result.writes.is_empty(), "unknown command must not reply");
+        // 连接仍可用：后续合法命令继续处理
+        let hb = CommandFrame { command: Command::Heartbeat as u16, sequence: 43, payload: vec![] };
+        assert!(session.process(&hb).accepted);
+    }
+
+    #[test]
+    fn get_position_replies_zero_scalar() {
+        let mut session = authenticated_session();
+        let frame = CommandFrame { command: Command::GetPosition as u16, sequence: 7, payload: vec![] };
+        let result = session.process(&frame);
+        assert!(result.accepted);
+        assert_eq!(result.writes.len(), 1);
+        // 线帧由 encode_command 封装（'$' 起始）；断言 ack 命令号与 5 字节标量在场。
+        let ack_cmd = Command::GetPositionAck as u16;
+        assert!(result.writes[0].windows(2).any(|w| w == [(ack_cmd >> 8) as u8, (ack_cmd & 0xff) as u8]));
+        // 标量应答：\x00 + u32BE(0)
+        assert!(result.writes[0].windows(5).any(|w| w == [0u8, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn add_mirror_replies_reject_scalar() {
+        let mut session = authenticated_session();
+        let frame = CommandFrame { command: Command::AddMirror as u16, sequence: 8, payload: vec![] };
+        let result = session.process(&frame);
+        assert!(result.accepted);
+        assert_eq!(result.writes.len(), 1);
+        // 线帧由 encode_command 封装（'$' 起始）；断言 ack 命令号与拒绝标量在场。
+        let ack_cmd = Command::AddMirrorAck as u16;
+        assert!(result.writes[0].windows(2).any(|w| w == [(ack_cmd >> 8) as u8, (ack_cmd & 0xff) as u8]));
+        assert!(result.writes[0].windows(5).any(|w| w == [0u8, 0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn open_before_set_play_source_is_allowed() {
+        let mut session = authenticated_session();
+        // legacy 无 Safety：payload 需带 NUL 终止；主机端口合法即可进入 Opened
+        let frame = CommandFrame {
+            command: Command::Open as u16,
+            sequence: 9,
+            payload: b"wfd://192.168.1.9:7236?mirrorMode=1\0".to_vec(),
+        };
+        let result = session.process(&frame);
+        assert!(result.accepted, "Open 前置不得断连: {}", result.reason);
+        assert_eq!(session.phase, ControlPhase::Opened);
     }
 }

@@ -136,6 +136,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::var("MIAIR_WEB_PORT").is_err() {
         std::env::set_var("MIAIR_WEB_PORT", options.web_port.to_string());
     }
+    // S1-15：身份持久化目录（默认 /data，与 devices.json/settings.json 一致）。
+    // identity.json 记录 device_id/uuid/id_hash，跨进程固定 idHash。
+    miaird::identity::set_data_dir(std::path::PathBuf::from(
+        std::env::var("MIAIR_DATA_DIR").unwrap_or_else(|_| "/data".into()),
+    ));
 
     let manager = miaird::instance::global();
 
@@ -232,8 +237,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if auto_mode { "自动桥接模式" } else { "静态模式" },
         options.web_port
     );
+    // S2-13：SIGTERM（容器 stop 的默认信号）与 ctrl_c 等价处理——先记日志，
+    // 再收敛所有实例（stop_instance 会 abort Lyra/5355/TCP/WFD 任务树）后退出。
+    // Windows 无 SIGTERM：行为保持原样（仅 ctrl_c）。
+    #[cfg(unix)]
+    {
+        let mut term =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = term.recv() => {},
+        }
+    }
+    #[cfg(not(unix))]
     tokio::signal::ctrl_c().await?;
-    log::info!("收到退出信号");
+    log::info!("收到退出信号，停止全部实例");
+    for config in manager.snapshot_configs() {
+        manager.stop_instance(&config.address).await;
+    }
     Ok(())
 }
 

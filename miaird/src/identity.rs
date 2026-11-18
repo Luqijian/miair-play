@@ -48,6 +48,102 @@ pub fn make_id_hash() -> String {
     B64.encode(bytes)
 }
 
+// ---------------------------------------------------------------------------
+// S1-15 身份持久化：/data/identity.json
+//
+// id_hash 是每进程随机的，重启即换——手机妙播按 (device_id, idHash) 认设备，
+// 频繁变化会触发重新配对/面板刷新。持久化后同一虚拟设备跨进程复用同一
+// id_hash（旧设备零操作迁移兼容：首次写入即固定，之后不再变化）。
+// 文件字段：device_id / uuid / id_hash / saved_at。uuid 本身已是 v5 确定性值，
+// 持久化只为完整记录。写入失败仅 warn，不阻断启动。
+// ---------------------------------------------------------------------------
+
+static DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// 进程启动时由 main.rs 注入数据目录（env MIAIR_DATA_DIR 或 /data）。
+pub fn set_data_dir(dir: std::path::PathBuf) {
+    let _ = DATA_DIR.set(dir);
+}
+
+fn identity_json_path() -> Option<std::path::PathBuf> {
+    DATA_DIR.get().map(|dir| dir.join("identity.json"))
+}
+
+fn saved_at_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 取（必要时生成并落盘）与 device_id 绑定的持久 id_hash。
+///
+/// 文件存在且 device_id 匹配 → 复用；否则生成新的并原子写回
+/// （先 .tmp 再 rename；Windows std::fs::rename 覆盖已存在目标）。
+pub fn persistent_id_hash(device_id: &str, device_uuid: &str) -> String {
+    let Some(path) = identity_json_path() else {
+        return make_id_hash();
+    };
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(record) = serde_json::from_str::<serde_json::Value>(&text) {
+            let saved_id = record.get("device_id").and_then(|v| v.as_str());
+            if saved_id == Some(device_id) {
+                if let Some(hash) = record.get("id_hash").and_then(|v| v.as_str()) {
+                    if !hash.is_empty() {
+                        return hash.to_string();
+                    }
+                }
+            }
+        }
+    }
+    let id_hash = make_id_hash();
+    let record = serde_json::json!({
+        "device_id": device_id,
+        "uuid": device_uuid,
+        "id_hash": id_hash,
+        "saved_at": saved_at_secs(),
+    });
+    let tmp = path.with_extension("json.tmp");
+    let write = std::fs::write(&tmp, serde_json::to_string_pretty(&record).unwrap_or_default())
+        .and_then(|_| std::fs::rename(&tmp, &path));
+    match write {
+        Ok(()) => log::info!(
+            "身份持久化: {} → {}（idHash={} 跨进程固定）",
+            device_id,
+            path.display(),
+            id_hash
+        ),
+        Err(e) => log::warn!("identity.json 写入失败（仅本次会话生效）: {e}"),
+    }
+    id_hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // S1-15：持久化往返——首次生成落盘，二次读取复用同一 id_hash。
+    // DATA_DIR 是 OnceLock，只允许一个测试注入（放到单个测试里做往返）。
+    #[test]
+    fn id_hash_persists_across_calls() {
+        let dir = std::env::temp_dir().join(format!("miaird-identity-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create tmp dir");
+        set_data_dir(dir.clone());
+        let device_id = "5A50D40F";
+        let uuid = uuid_for(device_id);
+        let first = persistent_id_hash(device_id, &uuid);
+        let second = persistent_id_hash(device_id, &uuid);
+        assert_eq!(first, second, "同一 device_id 必须复用持久 id_hash");
+        let text = std::fs::read_to_string(dir.join("identity.json")).expect("identity.json");
+        let record: serde_json::Value = serde_json::from_str(&text).expect("json");
+        assert_eq!(record["device_id"], device_id);
+        assert_eq!(record["uuid"], uuid);
+        assert_eq!(record["id_hash"], first.as_str());
+        assert!(record["saved_at"].as_u64().is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 pub fn build_mico_json(device_uuid: &str) -> Vec<u8> {
     MICO_JSON_TEMPLATE.replace("{uuid}", device_uuid).into_bytes()
 }

@@ -9,10 +9,22 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use log::{info, warn};
+use log::{debug, info, warn};
 use rand::RngCore;
+
+/// S1-13：载荷日志统一入口 —— 默认 debug!（默认日志级别不输出），
+/// 且只有开了 `MIAIR_DEBUG_PAYLOAD=1` 才带完整 hex，否则只带安全摘要。
+macro_rules! payload_log {
+    ($fmt:literal $($rest:tt)*) => {{
+        if debug_payload_enabled() {
+            info!($fmt $($rest)*);
+        } else {
+            debug!($fmt $($rest)*);
+        }
+    }};
+}
 use socket2::{Domain, Protocol, Socket as S2Socket, Type};
 use tokio::net::UdpSocket;
 
@@ -359,7 +371,12 @@ fn handle_datagram(
         // 2) 帧路由（需要 lyra_states，须在会话借用结束后）
         let mut responses: Vec<Vec<u8>> = Vec::new();
         for frame in frames {
-            info!("MPT 应用帧 {}B from {}: {}", frame.len(), addr.ip(), hex_preview(&frame, 512));
+            payload_log!(
+                "MPT 应用帧 {}B from {}: {}",
+                frame.len(),
+                addr.ip(),
+                hex_preview(&frame, 512)
+            );
             let resp = if local_port == identity.control_port {
                 control_frame_handler(frame, &addr, identity, st)
             } else {
@@ -411,7 +428,7 @@ fn default_app_frame_handler(
             let mut out = Vec::new();
             for chunk in chunks {
                 st.response_count += 1;
-                info!(
+                payload_log!(
                     "lyra 响应 #{} {}B to {}: {}",
                     st.response_count,
                     chunk.len(),
@@ -471,8 +488,15 @@ fn control_frame_handler(
             warn!("控制通道 0x81 帧解密失败（试过 {} 个密钥）", candidate_keys.len());
             return Vec::new();
         };
-        info!("控制通道 0x81 解密 {}B: {}", plain.len(), hex_preview(&plain, plain.len()));
-        info!(
+        // S1-13：解密明文/认证 JSON 只在 MIAIR_DEBUG_PAYLOAD=1 时完整输出；
+        // 默认只给 debug! 摘要（长度），避免敏感载荷进日志。
+        payload_log!(
+            "控制通道 0x81 解密 {}B ctrl_key={} 前缀={}",
+            plain.len(),
+            key_preview(&ctrl_key),
+            hex_preview(&plain, 16)
+        );
+        payload_log!(
             "控制通道认证请求 JSON: {}",
             String::from_utf8_lossy(&plain[26.min(plain.len())..])
         );
@@ -481,7 +505,7 @@ fn control_frame_handler(
         else {
             return Vec::new();
         };
-        info!(
+        payload_log!(
             "控制通道认证响应 mode={mode} {}B: {}",
             response_plain.len(),
             hex_preview(&response_plain, 80)
@@ -562,6 +586,22 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn hex_preview(data: &[u8], max: usize) -> String {
     data.iter().take(max).map(|b| format!("{b:02x}")).collect()
+}
+
+/// S1-13：仅在 `MIAIR_DEBUG_PAYLOAD=1` 时允许把解密明文/原始帧整段打进日志。
+/// 默认关闭，防止明文载荷（含 authKey 等敏感字段）泄漏到日志文件。
+pub fn debug_payload_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("MIAIR_DEBUG_PAYLOAD")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
+/// 密钥类内容的安全日志预览：只给长度 + 前 4 字节 hex，绝不整段输出。
+fn key_preview(key: &[u8]) -> String {
+    format!("{}B[{}…]", key.len(), hex_preview(key, 4))
 }
 
 /// 标准 mDNS 应答: PTR(answer) + SRV/TXT/A(additional)，cache-flush。
