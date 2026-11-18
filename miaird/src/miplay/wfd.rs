@@ -190,6 +190,11 @@ pub async fn run_wfd(cfg: WfdConfig, media_signal: mpsc::UnboundedSender<()>) ->
             let (mut media_read, _media_write) = tokio::io::split(media_stream);
             let mut buf = vec![0u8; 32 * 1024];
             let mut first_media = true;
+            // 组播场景：手机会给组内非主成员提前关闭 RTSP 控制腿，但媒体腿继续。
+            // RTSP 关闭不再立即收尾，改为「5s 无媒体才收尾」；单播场景手机停止
+            // 投送时会关媒体 socket（Ok(0) 分支）或触发上层空闲超时，不受影响。
+            let mut rtsp_ended = false;
+            let mut media_grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
 
             outcome = 'media: loop {
                 tokio::select! {
@@ -217,6 +222,7 @@ pub async fn run_wfd(cfg: WfdConfig, media_signal: mpsc::UnboundedSender<()>) ->
                             }
                             if first_media {
                                 first_media = false;
+                                media_grace = None;
                                 log::info!(
                                     "MiPlay WFD 首个媒体帧: {}B TS，解密统计 {:?}",
                                     ts.len(),
@@ -226,8 +232,17 @@ pub async fn run_wfd(cfg: WfdConfig, media_signal: mpsc::UnboundedSender<()>) ->
                             }
                         }
                     }
-                    _ = &mut rtsp_done_rx => {
-                        log::info!("WFD RTSP 控制任务结束，媒体会话收尾");
+                    _ = &mut rtsp_done_rx, if !rtsp_ended => {
+                        rtsp_ended = true;
+                        media_grace = Some(Box::pin(tokio::time::sleep(Duration::from_secs(5))));
+                        log::info!("WFD RTSP 控制腿提前结束（组播副成员正常现象），媒体腿继续，5s 无媒体则收尾");
+                    }
+                    _ = async {
+                        if let Some(g) = media_grace.as_mut() {
+                            g.await;
+                        }
+                    }, if media_grace.is_some() => {
+                        log::info!("RTSP 关闭后媒体静默 5s，WFD 会话收尾");
                         break 'media Ok(());
                     }
                 }
