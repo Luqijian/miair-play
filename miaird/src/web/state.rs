@@ -1,0 +1,222 @@
+//! AppState（P10 §6.3）：只读聚合 + EventBus。
+//!
+//! - `configs`：运行中实例的镜像（由 instance::Manager 在收敛后写入；
+//!   静态模式 = 启动集）——这是 AppState 唯一可写聚合项。
+//! - `bus: EventBus`：事件/日志环形缓冲 + sessions/pcm 活动信号。
+//! - `media_info`：手机推送的歌曲元数据快照（会话结束时丢弃）。
+//!
+//! 路由（mod.rs）只做读聚合与控制下发；外部模块（media.rs / control.rs /
+//! tcp.rs 等）通过本模块的公共函数写入，名字与签名保持不变。
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use serde_json::{json, Value};
+
+use super::events::EventBus;
+
+#[derive(Clone, Debug)]
+pub struct InstanceConfig {
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub ap2_target: Option<String>,
+}
+
+/// 手机 `SetMediaInfo(0x0012)` 推送的歌曲元数据。
+///
+/// 这是**条件性协议能力**：不同 App/系统版本不一定带全部字段，也可能完全不带。
+/// 缺失时 WebUI 回落到「妙播实时投送」占位文案，不显示上一首的旧值。
+#[derive(Clone, Debug, Default)]
+pub struct MediaInfo {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub source_name: String,
+    pub cover_url: String,
+    pub duration_secs: u64,
+    pub position_secs: u64,
+    pub updated: Option<Instant>,
+}
+
+impl MediaInfo {
+    /// 至少要有标题/歌手/专辑之一才算有效，避免空载荷覆盖掉已有信息。
+    pub fn is_meaningful(&self) -> bool {
+        !self.title.is_empty() || !self.artist.is_empty() || !self.album.is_empty()
+    }
+}
+
+pub struct AppState {
+    /// 运行中实例的镜像（由 instance::Manager 在收敛后写入；静态模式 = 启动集）。
+    pub configs: std::sync::RwLock<Vec<InstanceConfig>>,
+    pub web_dir: PathBuf,
+    pub started_at: Instant,
+    pub(crate) bus: EventBus,
+    pub(crate) media_info: Mutex<Option<MediaInfo>>,
+}
+
+static STATE: OnceLock<Arc<AppState>> = OnceLock::new();
+
+pub fn state() -> Option<&'static Arc<AppState>> {
+    STATE.get()
+}
+
+pub fn init(configs: Vec<InstanceConfig>, web_dir: PathBuf) -> Arc<AppState> {
+    let app = Arc::new(AppState {
+        configs: std::sync::RwLock::new(configs),
+        web_dir,
+        started_at: Instant::now(),
+        bus: EventBus::new(),
+        media_info: Mutex::new(None),
+    });
+    let _ = STATE.set(app.clone());
+    app
+}
+
+pub(crate) fn mmss(secs: u64) -> String {
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+pub fn emit(level: &str, title: &str, detail: &str) {
+    if let Some(app) = state() {
+        app.bus.emit(level, title, detail);
+    }
+}
+
+pub fn push_log(level: &str, module: &str, message: &str) {
+    if let Some(app) = state() {
+        app.bus.push_log(level, module, message);
+    }
+}
+
+pub fn set_session(active: bool) {
+    if let Some(app) = state() {
+        if active {
+            app.bus.session_up();
+        } else {
+            app.bus.session_down();
+            // 会话结束即丢弃元数据与封面，避免下一会话沿用上一首的残留
+            if let Ok(mut guard) = app.media_info.lock() {
+                *guard = None;
+            }
+            crate::artwork::clear();
+        }
+    }
+}
+
+/// 记录手机推送的歌曲元数据（由 `control.rs::set_media_info` 调用）。
+pub fn set_media_info(info: MediaInfo) {
+    // 先拼好事件文案，再移动 info 进状态锁。
+    let detail = format!(
+        "{} · {}",
+        if info.title.is_empty() { "未知曲目" } else { info.title.as_str() },
+        if info.artist.is_empty() { "未知歌手" } else { info.artist.as_str() },
+    );
+    if let Some(app) = state() {
+        if let Ok(mut guard) = app.media_info.lock() {
+            *guard = Some(info);
+        }
+        emit("info", "歌曲元数据已更新", &detail);
+    }
+}
+
+/// 重锚当前播放位置（手机 SetPosition 到达时调用；此后进度从该位置走墙钟）。
+pub fn set_media_position(secs: u64) {
+    if let Some(app) = state() {
+        if let Ok(mut guard) = app.media_info.lock() {
+            if let Some(info) = guard.as_mut() {
+                info.position_secs = secs;
+                info.updated = Some(Instant::now());
+            }
+        }
+    }
+}
+
+/// 读取当前歌单元数据快照（无则返回 None）。
+pub fn media_info() -> Option<MediaInfo> {
+    state().and_then(|app| app.media_info.lock().ok().and_then(|g| g.clone()))
+}
+
+pub fn report_peak(peak: i32) {
+    if let Some(app) = state() {
+        app.bus.report_peak(peak);
+    }
+}
+
+/// 每次 PCM 块到达都刷新（media.rs 媒体循环调用），供 /api/health 的
+/// lastPcmSecondsAgo 反映「最近一次 PCM 活动」而不是「会话开始时间」。
+pub fn note_pcm_activity() {
+    if let Some(app) = state() {
+        app.bus.note_activity();
+    }
+}
+
+/// WAV 捕获开关（WebUI「停止捕获」）。关闭后音频转发照常，只是不再落盘。
+static CAPTURE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub fn capture_enabled() -> bool {
+    CAPTURE_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_capture_enabled(enabled: bool) {
+    CAPTURE_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// Settings（WebUI 设置页持久化）
+//
+// 落盘 `/data/settings.json`：名称 / 控制端口 / 输出目标 / WebUI 端口需要重启
+// 生效（由 main.rs 启动时读取覆盖默认值）；WAV 捕获开关立即生效。
+// ---------------------------------------------------------------------------
+
+pub(crate) fn settings_path() -> PathBuf {
+    std::env::var("MIAIR_SETTINGS")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/data/settings.json"))
+}
+
+/// 读取已保存的设置（无文件/损坏时返回空对象，不阻塞启动）。
+pub fn saved_settings() -> Value {
+    let path = settings_path();
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!({})),
+        Err(_) => json!({}),
+    }
+}
+
+/// 读取保存值中的字符串（供 main.rs 覆盖默认值）。
+pub fn saved_string(key: &str) -> Option<String> {
+    saved_settings()
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// 读取保存值中的整数。
+pub fn saved_u16(key: &str) -> Option<u16> {
+    let raw = saved_settings().get(key).cloned()?;
+    raw.as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+        .or_else(|| raw.as_str().and_then(|v| v.parse().ok()))
+}
+
+/// 包裹 env_logger：每条日志同时进入 WebUI 的环形缓冲。
+pub struct WebLogger<T: log::Log>(pub T);
+
+impl<T: log::Log> log::Log for WebLogger<T> {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        self.0.enabled(metadata)
+    }
+    fn log(&self, record: &log::Record<'_>) {
+        push_log(&record.level().to_string(), record.target(), &format!("{}", record.args()));
+        self.0.log(record);
+    }
+    fn flush(&self) {
+        self.0.flush();
+    }
+}

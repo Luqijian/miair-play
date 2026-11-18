@@ -1,5 +1,8 @@
 //! P6：WebUI 后端（axum REST + SSE + 静态托管），对齐 `webui/src/data/mock.ts` 契约。
 //!
+//! P10 重构：状态与事件收进 `state.rs`（AppState 只读聚合）与 `events.rs`
+//! （EventBus），本文件只保留路由/处理器——读聚合与控制下发。
+//!
 //! - `GET /api/dashboard`：一次返回全部页面数据（真实实例、运行时事件、日志、WAV 捕获）
 //! - `GET /api/events`：SSE 心跳，前端收到后刷新 dashboard
 //! - `GET /api/health`：健康检查
@@ -8,12 +11,19 @@
 //! 日志通过 `WebLogger` 包裹 env_logger，把每条真实日志同步进环形缓冲，
 //! 所以诊断页看到的就是容器日志，不是伪造数据。
 
-use std::collections::VecDeque;
+mod events;
+mod state;
+
+pub use state::{
+    capture_enabled, init, media_info, note_pcm_activity, push_log, report_peak, saved_settings,
+    saved_string, saved_u16, set_capture_enabled, set_media_info, set_media_position, set_session,
+    state, emit, InstanceConfig, MediaInfo, AppState, WebLogger,
+};
+
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use axum::extract::{Path as UrlPath, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -23,225 +33,7 @@ use axum::{Json, Router};
 use futures_util::stream;
 use serde_json::{json, Value};
 
-const MAX_EVENTS: usize = 100;
-const MAX_LOGS: usize = 200;
-
-#[derive(Clone, Debug)]
-pub struct InstanceConfig {
-    pub name: String,
-    pub address: String,
-    pub port: u16,
-    pub ap2_target: Option<String>,
-}
-
-#[derive(Clone)]
-struct EventEntry {
-    time: String,
-    level: String,
-    title: String,
-    detail: String,
-}
-
-#[derive(Clone)]
-struct LogEntry {
-    time: String,
-    level: String,
-    module: String,
-    message: String,
-}
-
-/// 手机 `SetMediaInfo(0x0012)` 推送的歌曲元数据。
-///
-/// 这是**条件性协议能力**：不同 App/系统版本不一定带全部字段，也可能完全不带。
-/// 缺失时 WebUI 回落到「妙播实时投送」占位文案，不显示上一首的旧值。
-#[derive(Clone, Debug, Default)]
-pub struct MediaInfo {
-    pub title: String,
-    pub artist: String,
-    pub album: String,
-    pub source_name: String,
-    pub cover_url: String,
-    pub duration_secs: u64,
-    pub position_secs: u64,
-    pub updated: Option<Instant>,
-}
-
-impl MediaInfo {
-    /// 至少要有标题/歌手/专辑之一才算有效，避免空载荷覆盖掉已有信息。
-    pub fn is_meaningful(&self) -> bool {
-        !self.title.is_empty() || !self.artist.is_empty() || !self.album.is_empty()
-    }
-}
-
-pub struct AppState {
-    /// 运行中实例的镜像（由 instance::Manager 在收敛后写入；静态模式 = 启动集）。
-    pub configs: std::sync::RwLock<Vec<InstanceConfig>>,
-    pub web_dir: PathBuf,
-    pub started_at: Instant,
-    events: Mutex<VecDeque<EventEntry>>,
-    logs: Mutex<VecDeque<LogEntry>>,
-    sessions: AtomicUsize,
-    pcm_peak: AtomicI32,
-    media_since: Mutex<Option<Instant>>,
-    media_info: Mutex<Option<MediaInfo>>,
-}
-
-static STATE: OnceLock<Arc<AppState>> = OnceLock::new();
-
-pub fn state() -> Option<&'static Arc<AppState>> {
-    STATE.get()
-}
-
-pub fn init(configs: Vec<InstanceConfig>, web_dir: PathBuf) -> Arc<AppState> {
-    let app = Arc::new(AppState {
-        configs: std::sync::RwLock::new(configs),
-        web_dir,
-        started_at: Instant::now(),
-        events: Mutex::new(VecDeque::with_capacity(MAX_EVENTS)),
-        logs: Mutex::new(VecDeque::with_capacity(MAX_LOGS)),
-        sessions: AtomicUsize::new(0),
-        pcm_peak: AtomicI32::new(0),
-        media_since: Mutex::new(None),
-        media_info: Mutex::new(None),
-    });
-    let _ = STATE.set(app.clone());
-    app
-}
-
-fn mmss(secs: u64) -> String {
-    format!("{:02}:{:02}", secs / 60, secs % 60)
-}
-
-fn clock() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let local = (secs + 8 * 3600) % 86_400;
-    format!("{:02}:{:02}:{:02}", local / 3600, (local % 3600) / 60, local % 60)
-}
-
-fn push<T: Clone>(buffer: &Mutex<VecDeque<T>>, limit: usize, item: T) {
-    if let Ok(mut guard) = buffer.lock() {
-        guard.push_front(item);
-        while guard.len() > limit {
-            guard.pop_back();
-        }
-    }
-}
-
-/// 清理用户可控字符串（title/detail 等）：去掉 `\n\r\t` 之外的 C0 控制字符，
-/// 防止伪造多行日志（日志注入）。保留 \n\r\t 以便合法换行正常展示。
-fn sanitize_log_text(text: &str) -> String {
-    text.chars()
-        .filter(|&c| c == '\n' || c == '\r' || c == '\t' || !c.is_control())
-        .collect()
-}
-
-/// 在关键路径记录一条活动事件（同时进日志流）。
-pub fn emit(level: &str, title: &str, detail: &str) {
-    let Some(app) = state() else { return };
-    let title = sanitize_log_text(title);
-    let detail = sanitize_log_text(detail);
-    push(
-        &app.events,
-        MAX_EVENTS,
-        EventEntry {
-            time: clock(),
-            level: level.to_string(),
-            title: title.clone(),
-            detail: detail.clone(),
-        },
-    );
-    push(
-        &app.logs,
-        MAX_LOGS,
-        LogEntry {
-            time: clock(),
-            level: level.to_uppercase(),
-            module: "miaird".into(),
-            message: format!("{title} — {detail}"),
-        },
-    );
-}
-
-pub fn push_log(level: &str, module: &str, message: &str) {
-    let Some(app) = state() else { return };
-    let message = sanitize_log_text(message);
-    push(
-        &app.logs,
-        MAX_LOGS,
-        LogEntry {
-            time: clock(),
-            level: level.to_uppercase(),
-            module: module.to_string(),
-            message,
-        },
-    );
-}
-
-pub fn set_session(active: bool) {
-    if let Some(app) = state() {
-        if active {
-            app.sessions.fetch_add(1, Ordering::Relaxed);
-            *app.media_since.lock().unwrap() = Some(Instant::now());
-        } else {
-            app.sessions.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                Some(n.saturating_sub(1))
-            })
-            .ok();
-            // 会话结束即丢弃元数据与封面，避免下一会话沿用上一首的残留
-            if let Ok(mut guard) = app.media_info.lock() {
-                *guard = None;
-            }
-            crate::artwork::clear();
-        }
-    }
-}
-
-/// 记录手机推送的歌曲元数据（由 `control.rs::set_media_info` 调用）。
-pub fn set_media_info(info: MediaInfo) {
-    // 先拼好事件文案，再移动 info 进状态锁。
-    let detail = format!(
-        "{} · {}",
-        if info.title.is_empty() { "未知曲目" } else { info.title.as_str() },
-        if info.artist.is_empty() { "未知歌手" } else { info.artist.as_str() },
-    );
-    if let Some(app) = state() {
-        if let Ok(mut guard) = app.media_info.lock() {
-            *guard = Some(info);
-        }
-        emit("info", "歌曲元数据已更新", &detail);
-    }
-}
-
-/// 重锚当前播放位置（手机 SetPosition 到达时调用；此后进度从该位置走墙钟）。
-pub fn set_media_position(secs: u64) {
-    if let Some(app) = state() {
-        if let Ok(mut guard) = app.media_info.lock() {
-            if let Some(info) = guard.as_mut() {
-                info.position_secs = secs;
-                info.updated = Some(Instant::now());
-            }
-        }
-    }
-}
-
-/// 读取当前歌单元数据快照（无则返回 None）。
-pub fn media_info() -> Option<MediaInfo> {
-    state().and_then(|app| app.media_info.lock().ok().and_then(|g| g.clone()))
-}
-
-/// WAV 捕获开关（WebUI「停止捕获」）。关闭后音频转发照常，只是不再落盘。
-static CAPTURE_ENABLED: AtomicBool = AtomicBool::new(true);
-
-pub fn capture_enabled() -> bool {
-    CAPTURE_ENABLED.load(Ordering::Relaxed)
-}
-
-pub fn set_capture_enabled(enabled: bool) {
-    CAPTURE_ENABLED.store(enabled, Ordering::Relaxed);
-}
+use state::mmss;
 
 /// 立即重发 mDNS/5355 公告 + 触发一轮局域网发现刷新（WebUI「重新发现设备」）。
 async fn rediscover() -> Json<Value> {
@@ -346,36 +138,6 @@ async fn capture_start() -> Json<Value> {
     Json(json!({"ok": true, "captureEnabled": true}))
 }
 
-pub fn report_peak(peak: i32) {
-    if let Some(app) = state() {
-        app.pcm_peak.fetch_max(peak, Ordering::Relaxed);
-    }
-}
-
-/// 每次 PCM 块到达都刷新（media.rs 媒体循环调用），供 /api/health 的
-/// lastPcmSecondsAgo 反映「最近一次 PCM 活动」而不是「会话开始时间」。
-pub fn note_pcm_activity() {
-    if let Some(app) = state() {
-        *app.media_since.lock().unwrap() = Some(Instant::now());
-    }
-}
-
-/// 包裹 env_logger：每条日志同时进入 WebUI 的环形缓冲。
-pub struct WebLogger<T: log::Log>(pub T);
-
-impl<T: log::Log> log::Log for WebLogger<T> {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        self.0.enabled(metadata)
-    }
-    fn log(&self, record: &log::Record<'_>) {
-        push_log(&record.level().to_string(), record.target(), &format!("{}", record.args()));
-        self.0.log(record);
-    }
-    fn flush(&self) {
-        self.0.flush();
-    }
-}
-
 // ---------------------------------------------------------------------------
 // HTTP handlers
 // ---------------------------------------------------------------------------
@@ -454,6 +216,15 @@ fn sample_peak(path: &Path, skip: u64, total: u64) -> i32 {
     peak
 }
 
+fn clock() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let local = (secs + 8 * 3600) % 86_400;
+    format!("{:02}:{:02}:{:02}", local / 3600, (local % 3600) / 60, local % 60)
+}
+
 async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
     let configs = app
         .configs
@@ -469,11 +240,11 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
                 "name": c.name,
                 "address": c.address,
                 "port": c.port,
-                "online": app.sessions.load(Ordering::Relaxed) > 0,
+                "online": app.bus.sessions() > 0,
                 "target": target,
                 // 目标带 classic:// 前缀 = Classic RAOP，其余按 AP2 直推
                 "mode": if target.starts_with("classic://") { "classic" } else { "ap2" },
-                "sessions": app.sessions.load(Ordering::Relaxed),
+                "sessions": app.bus.sessions(),
             })
         })
         .collect();
@@ -529,10 +300,14 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
         }));
     }
 
-    let sessions = app.sessions.load(Ordering::Relaxed);
-    let since = app.media_since.lock().ok().and_then(|g| *g);
+    let sessions = app.bus.sessions();
+    let since = app.bus.media_since();
     let elapsed = since.map(|s| s.elapsed().as_secs()).unwrap_or(0);
-    let media = app.media_info.lock().ok().and_then(|g| g.clone());
+    let media = app
+        .media_info
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
     let speaker_name = configs.first().map(|c| c.name.clone()).unwrap_or_default();
     // 有真实元数据就用真实值；单字段缺失按字段回落，绝不沿用上一首的残留。
     let (track, artist, album, duration_text, elapsed_secs, progress) = match &media {
@@ -592,24 +367,8 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
         "coverUrl": cover_url,
     });
 
-    let events: Vec<Value> = app
-        .events
-        .lock()
-        .map(|g| {
-            g.iter()
-                .map(|e| json!({"time": e.time, "level": e.level, "title": e.title, "detail": e.detail}))
-                .collect()
-        })
-        .unwrap_or_default();
-    let logs: Vec<Value> = app
-        .logs
-        .lock()
-        .map(|g| {
-            g.iter()
-                .map(|l| json!({"time": l.time, "level": l.level, "module": l.module, "message": l.message}))
-                .collect()
-        })
-        .unwrap_or_default();
+    let events = app.bus.events_json();
+    let logs = app.bus.logs_json();
 
     let discovered: Vec<Value> = crate::discovery::airplay_browse::snapshot()
         .iter()
@@ -640,7 +399,7 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
             "version": crate::VERSION,
             "uptimeSeconds": app.started_at.elapsed().as_secs(),
             "sessions": sessions,
-            "pcmPeak": app.pcm_peak.load(Ordering::Relaxed),
+            "pcmPeak": app.bus.pcm_peak(),
             "captureEnabled": capture_enabled(),
             "artworkVersion": artwork_version,
         },
@@ -657,10 +416,8 @@ async fn health(State(app): State<Arc<AppState>>) -> Json<Value> {
         .map(|g| g.len())
         .unwrap_or(0);
     let last_pcm_secs_ago = app
-        .media_since
-        .lock()
-        .ok()
-        .and_then(|g| *g)
+        .bus
+        .media_since()
         .map(|s| s.elapsed().as_secs());
     Json(json!({
         "ok": true,
@@ -669,7 +426,7 @@ async fn health(State(app): State<Arc<AppState>>) -> Json<Value> {
         "uptimeSeconds": app.started_at.elapsed().as_secs(),
         // 最近一帧 PCM 距今秒数；从未收到 PCM 时为 null
         "lastPcmSecondsAgo": last_pcm_secs_ago,
-        "sessions": app.sessions.load(Ordering::Relaxed),
+        "sessions": app.bus.sessions(),
     }))
 }
 
@@ -771,47 +528,6 @@ async fn asset(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Settings（WebUI 设置页持久化）
-//
-// 落盘 `/data/settings.json`：名称 / 控制端口 / 输出目标 / WebUI 端口需要重启
-// 生效（由 main.rs 启动时读取覆盖默认值）；WAV 捕获开关立即生效。
-// ---------------------------------------------------------------------------
-
-fn settings_path() -> PathBuf {
-    std::env::var("MIAIR_SETTINGS")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/data/settings.json"))
-}
-
-/// 读取已保存的设置（无文件/损坏时返回空对象，不阻塞启动）。
-pub fn saved_settings() -> Value {
-    let path = settings_path();
-    match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!({})),
-        Err(_) => json!({}),
-    }
-}
-
-/// 读取保存值中的字符串（供 main.rs 覆盖默认值）。
-pub fn saved_string(key: &str) -> Option<String> {
-    saved_settings()
-        .get(key)
-        .and_then(|v| v.as_str())
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-}
-
-/// 读取保存值中的整数。
-pub fn saved_u16(key: &str) -> Option<u16> {
-    let raw = saved_settings().get(key).cloned()?;
-    raw.as_u64()
-        .and_then(|v| u16::try_from(v).ok())
-        .or_else(|| raw.as_str().and_then(|v| v.parse().ok()))
-}
-
 fn effective_settings(app: &AppState) -> Value {
     let configs = app
         .configs
@@ -877,7 +593,7 @@ async fn put_settings(
         next["captureEnabled"] = json!(capture);
     }
 
-    let path = settings_path();
+    let path = state::settings_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

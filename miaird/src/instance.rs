@@ -1,4 +1,5 @@
-//! 实例生命周期管理：虚拟音箱的动态创建/销毁与期望态收敛。
+//! 实例生命周期管理（supervisor 角色，P10 §6.3）：虚拟音箱的动态创建/销毁
+//! 与期望态收敛。
 //!
 //! 把 main() 里原来的内联装配循环抽成 Manager：每个实例是一个自足单元
 //! （Lyra/Lan5355/TcpReceiver 都带 stop()），Manager 按「虚拟 IP」登记句柄，
@@ -7,6 +8,10 @@
 //!
 //! 失败隔离：任一实例启动失败（如虚拟 IP 别名未就绪）只记日志/发活动事件，
 //! 进入 30s 重试队列，绝不拖垮进程——与静态装配的 `?` 直接退出语义不同。
+//!
+//! P10：每个运行实例的取消任务集合（cancel 任务集合 + joins）收进
+//! `InstanceCtx`——沿用 P8 已有的 `TaskRegistry`（AbortHandle）模式包装，
+//! 不引入新依赖。stop 时由 ctx 整树收敛。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,6 +25,62 @@ use crate::lyra::server::LyraMptServer;
 use crate::miplay::tcp::MiplayTcpReceiver;
 use crate::web::{self, InstanceConfig};
 
+/// 单个运行实例的取消/回收上下文（P10 §6.3：InstanceCtx supervisor 角色）。
+///
+/// - `tasks`：S1-09 的控制会话/WFD 子任务登记表（TaskRegistry/AbortHandle），
+///   stop 时整树 abort（abort 接收循环不会波及已 spawn 的连接/媒体任务，
+///   必须显式收敛）。
+/// - `joins`：实例自身的后台循环任务（目标名透传刷新等）句柄集合，stop 时
+///   全部 abort 并清空。
+pub struct InstanceCtx {
+    /// 当前实例配置（启动时的快照）。
+    pub config: InstanceConfig,
+    /// cancel 任务集合：控制会话/WFD 任务树（abort-all 语义，幂等）。
+    tasks: Option<Arc<crate::miplay::tcp::TaskRegistry>>,
+    /// joins：实例自有后台任务的 JoinHandle 集合。
+    joins: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl InstanceCtx {
+    pub fn new(config: InstanceConfig) -> Self {
+        Self {
+            config,
+            tasks: None,
+            joins: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// 登记控制会话/WFD 任务树（由 MiplayTcpReceiver 的 registry 提供）。
+    pub fn set_task_registry(&mut self, tasks: Arc<crate::miplay::tcp::TaskRegistry>) {
+        self.tasks = Some(tasks);
+    }
+
+    /// 登记一个实例自有后台任务：同时进 TaskRegistry 与 joins。
+    pub fn track(&self, handle: JoinHandle<()>) {
+        if let Some(tasks) = &self.tasks {
+            tasks.register(&handle);
+        }
+        if let Ok(mut joins) = self.joins.lock() {
+            joins.retain(|h| !h.is_finished());
+            joins.push(handle);
+        }
+    }
+
+    /// 取消全部登记任务（幂等）：先 abort joins，再整树 abort 任务树。
+    pub fn cancel(&mut self) {
+        if let Ok(mut joins) = self.joins.lock() {
+            for handle in joins.drain(..) {
+                handle.abort();
+            }
+        }
+        // S1-09：控制会话/WFD 任务树整树 abort（abort 接收循环不会波及
+        // 已 spawn 的连接/媒体任务，必须显式收敛）。
+        if let Some(tasks) = self.tasks.take() {
+            tasks.abort_all();
+        }
+    }
+}
+
 pub struct Manager {
     instances: Mutex<HashMap<String, RunningInstance>>,
 }
@@ -28,9 +89,8 @@ struct RunningInstance {
     config: InstanceConfig,
     lyra: LyraMptServer,
     lan: Lan5355Responder,
-    handles: Vec<JoinHandle<()>>,
-    /// S1-09：控制会话/WFD 子任务登记表，stop 时整树 abort。
-    tasks: Option<Arc<crate::miplay::tcp::TaskRegistry>>,
+    /// P10：取消任务集合 + joins（见 `InstanceCtx`）。
+    ctx: InstanceCtx,
 }
 
 static MANAGER: OnceLock<Manager> = OnceLock::new();
@@ -156,6 +216,9 @@ impl Manager {
         );
         let identity = Arc::new(identity_struct);
 
+        // P10：实例级取消上下文（TaskRegistry + joins）随实例一起创建。
+        let mut ctx = InstanceCtx::new(config.clone());
+
         let mut lyra = LyraMptServer::start(identity.clone(), config.port)
             .await
             .map_err(|e| e.to_string())?;
@@ -189,12 +252,13 @@ impl Manager {
         };
         // S1-09：先取登记表再 spawn——spawn 后任一步失败都能整树回滚。
         let tcp_tasks = tcp.registry();
+        ctx.set_task_registry(tcp_tasks);
         let tcp_handle = tcp.spawn();
-        let mut handles = vec![tcp_handle];
+        ctx.track(tcp_handle);
         // 目标名透传刷新循环（AP2/Classic 同样适用；缓存命中时开销为零）
         if let Some(spec) = config.ap2_target.clone() {
             let host = host_of(&spec);
-            handles.push(tokio::spawn(async move {
+            let refresh = tokio::spawn(async move {
                 loop {
                     let resolved = crate::discovery::airplay_names::resolve(&host).await;
                     tokio::time::sleep(Duration::from_secs(if resolved.is_some() {
@@ -204,7 +268,8 @@ impl Manager {
                     }))
                     .await;
                 }
-            }));
+            });
+            ctx.track(refresh);
         }
 
         let target = config.ap2_target.as_deref().unwrap_or("未配置（仅 PCM 捕获）");
@@ -223,7 +288,7 @@ impl Manager {
         );
         self.instances.lock().map_err(|_| "实例表锁损坏")?.insert(
             config.address.clone(),
-            RunningInstance { config, lyra, lan, handles, tasks: Some(tcp_tasks) },
+            RunningInstance { config, lyra, lan, ctx },
         );
         Ok(())
     }
@@ -237,14 +302,8 @@ impl Manager {
         let Some(mut running) = removed else { return };
         let _ = running.lyra.stop().await;
         let _ = running.lan.stop().await;
-        for handle in &running.handles {
-            handle.abort();
-        }
-        // S1-09：控制会话/WFD 任务树整树 abort（abort 接收循环不会波及
-        // 已 spawn 的连接/媒体任务，必须显式收敛）。
-        if let Some(tasks) = running.tasks.take() {
-            tasks.abort_all();
-        }
+        // P10：ctx.cancel() = joins abort + 任务树整树 abort（幂等）。
+        running.ctx.cancel();
         lan5355::unregister_announcer(key);
         log::info!("虚拟音箱已下线: {} @ {}", running.config.name, key);
         web::emit("info", "虚拟音箱已下线", &format!("{} @ {}", running.config.name, key));
