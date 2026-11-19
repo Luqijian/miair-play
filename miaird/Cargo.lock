@@ -866,6 +866,7 @@ dependencies = [
  "jpeg-encoder",
  "log",
  "md-5",
+ "num-bigint",
  "p256",
  "rand",
  "serde",
