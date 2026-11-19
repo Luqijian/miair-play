@@ -33,6 +33,8 @@ pub const AUDIO_FORMAT_ALAC_44100_16_2: i64 = 0x4_0000;
 pub const CLOCK_RATE: u32 = 44_100;
 /// 默认 RTSP 控制端口（接收端 mDNS 声明，报告 02 §3，B）。
 pub const DEFAULT_RTSP_PORT: u16 = 7000;
+/// 响应缓冲软上限提示（transport.rs 用；16× 即单次响应最多约 16 个满帧）。
+pub const MAX_FRAME_HINT: usize = 1024;
 
 // ---------------------------------------------------------------------------
 // 状态机（设计稿 §4 Phase 枚举）
