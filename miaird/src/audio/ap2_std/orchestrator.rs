@@ -1,0 +1,229 @@
+//! P12 S5 编排层：把已验证的 AP2 协议原语串成 7 步发送流程。
+//!
+//! 7 步（设计稿 §3.1 / airplay2-sender-cpp A 级 / 报告 02 §6.1 B）：
+//!   1. TCP 连 host:7000（发现由调用方/mDNS 完成，本层从 host:port 起）
+//!   2. HAP transient pair-setup M1→M4（pairing.rs）→ EncryptionKey=S、shk=SHA512(S)[:32]
+//!   3. 之后所有 RTSP 走加密帧（transport.rs EncryptedSession）
+//!   4. GET /info `{qualifier:["txtAirPlay"]}`（sender.rs get_info_body）
+//!   5. SETUP#1 会话体（设备信息+timing）→ 读 eventPort/timingPort
+//!   6. TCP 连 eventPort（event channel 就绪）+ GET /info（无 body）+ RECORD
+//!   7. SETUP#2 流（streams[{type96,shk,...}]）→ 读 dataPort/controlPort
+//!
+//! 失败即止条件见设计稿 §3.1。streaming/pause/resume/teardown 由
+//! [`OrchestratedSession`] 提供，音频帧由 `AudioStream::seal_alac` 加密后 UDP 发往 dataPort。
+//!
+//! 本层可被 mock accessory 端到端测试（不依赖 S0）；真机门由 S0 接收端验证。
+
+use super::pairing::{self, Pairing};
+use super::sender::{self, Phase, SessionSetupParams, RtspRequest, RtspResponse};
+use super::transport::EncryptedSession;
+use std::time::Duration;
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::time::timeout;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 会话建立所需设备身份参数（与现有 ap2.rs role/identity 对齐）。
+#[derive(Debug, Clone)]
+pub struct SessionIdentity {
+    pub device_id: String,
+    pub model: String,
+    pub name: String,
+    pub mac_address: String,
+    pub source_version: String,
+    pub session_uuid: String,
+    pub group_uuid: String,
+    pub eiv: [u8; 16],
+}
+
+/// 建立完成的编排会话：持有控制通道、event 通道、音频 UDP socket 与状态机。
+pub struct OrchestratedSession {
+    control: EncryptedSession,
+    _event: TcpStream, // 保活占位；event channel 保活后续接入
+    audio_sock: UdpSocket,
+    audio: AudioStreamHolder,
+    phase: Phase,
+    session_id: String,
+}
+
+/// 音频流封装（sender.rs::AudioStream 不暴露 nonce/seq 之外字段，这里只调度）。
+struct AudioStreamHolder {
+    inner: sender::AudioStream,
+    remote: std::net::SocketAddr,
+}
+
+impl OrchestratedSession {
+    /// 7 步建立会话。失败返回带阶段信息的错误（便于定位是哪一步被接收端拒绝）。
+    pub async fn establish(
+        host: &str,
+        port: u16,
+        pin: &[u8],
+        identity: &SessionIdentity,
+    ) -> Result<Self, String> {
+        // 步 1+2：TCP 连 + pair-setup M1→M4
+        let addr = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| format!("[step1] 解析 {host}:{port} 失败: {e}"))?
+            .find(|a| a.is_ipv4())
+            .ok_or_else(|| format!("[step1] {host}:{port} 无 IPv4 地址"))?;
+        let mut plain = timeout(IO_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| "[step1] TCP 连接超时".to_string())?
+            .map_err(|e| format!("[step1] TCP 连接失败: {e}"))?;
+        let pairing: Pairing = pairing::pair_setup(&mut plain, pin)
+            .await
+            .map_err(|e| format!("[step2] pair-setup 失败: {e}"))?;
+
+        // 步 3：切加密 RTSP（复用同一 TCP 流）
+        let mut control = EncryptedSession::from_stream(plain, &pairing.encryption_key)
+            .map_err(|e| format!("[step3] 加密通道建立失败: {e}"))?;
+
+        let session_id = identity.session_uuid.clone();
+        let session_uri = format!("rtsp://{host}/{session_id}");
+
+        // 步 4：GET /info
+        let cseq = control.next_cseq();
+        let req = RtspRequest::new("GET", "/info", cseq)
+            .body(sender::get_info_body(), "application/x-plist");
+        let resp = control.send_request(&req).await.map_err(|e| format!("[step4] GET /info 失败: {e}"))?;
+        require_200(&resp, "step4 GET /info")?;
+        let initial_volume = sender::parse_info_volume(&resp.body).ok().flatten();
+
+        // 步 5：SETUP#1 会话体
+        let params = SessionSetupParams {
+            device_id: &identity.device_id,
+            model: &identity.model,
+            name: &identity.name,
+            session_uuid: &identity.session_uuid,
+            group_uuid: &identity.group_uuid,
+            mac_address: &identity.mac_address,
+            source_version: &identity.source_version,
+            eiv: identity.eiv,
+        };
+        let setup1_body = sender::setup_session_body(&params);
+        let cseq = control.next_cseq();
+        let req = RtspRequest::new("SETUP", &session_uri, cseq)
+            .header("Transport", "RTP/AVP/UDP;unicast")
+            .body(setup1_body, "application/x-plist");
+        let resp = control.send_request(&req).await.map_err(|e| format!("[step5] SETUP#1 失败: {e}"))?;
+        require_200(&resp, "step5 SETUP#1")?;
+        let (event_port, _timing_port) = sender::parse_setup_session_response(&resp.body)
+            .map_err(|e| format!("[step5] 解析 eventPort 失败: {e}"))?;
+        let event_port = event_port.ok_or("[step5] 响应缺 eventPort（失败即止）")?;
+
+        // 步 6：连 eventPort（须在 RECORD 之前）+ GET /info（无 body）+ RECORD
+        let event_addr = std::net::SocketAddr::new(addr.ip(), event_port);
+        let event = timeout(IO_TIMEOUT, TcpStream::connect(event_addr))
+            .await
+            .map_err(|_| "[step6] 连 eventPort 超时".to_string())?
+            .map_err(|e| format!("[step6] 连 eventPort 失败: {e}"))?;
+
+        let cseq = control.next_cseq();
+        let req = RtspRequest::new("GET", "/info", cseq);
+        let resp = control.send_request(&req).await.map_err(|e| format!("[step6] GET /info(无 body) 失败: {e}"))?;
+        require_200(&resp, "step6 GET /info")?;
+        if let Some(v) = sender::parse_info_volume(&resp.body).ok().flatten().or(initial_volume) {
+            log::debug!("AP2 接收端初始音量: {v}");
+        }
+
+        let cseq = control.next_cseq();
+        let req = RtspRequest::new("RECORD", &session_uri, cseq)
+            .header("Range", "npt=0-");
+        let resp = control.send_request(&req).await.map_err(|e| format!("[step6] RECORD 失败: {e}"))?;
+        require_200(&resp, "step6 RECORD")?;
+
+        // 步 7：SETUP#2 流（控制端口用一个临时 UDP 端口占位，真实音频发往 dataPort）
+        let audio_sock = UdpSocket::bind("0.0.0.0:0").await.map_err(|e| format!("[step7] UDP bind 失败: {e}"))?;
+        let control_port = audio_sock.local_addr().map_err(|e| format!("[step7] local_addr 失败: {e}"))?.port();
+        let setup2_body = sender::setup_stream_body(&pairing.shk, control_port);
+        let cseq = control.next_cseq();
+        let req = RtspRequest::new("SETUP", &session_uri, cseq)
+            .body(setup2_body, "application/x-plist");
+        let resp = control.send_request(&req).await.map_err(|e| format!("[step7] SETUP#2 失败: {e}"))?;
+        require_200(&resp, "step7 SETUP#2")?;
+        let (data_port, _peer_control) = sender::parse_setup_stream_response(&resp.body)
+            .map_err(|e| format!("[step7] 解析 dataPort 失败: {e}"))?;
+        let data_port = data_port.ok_or("[step7] 响应缺 dataPort（禁止硬编码，失败即止）")?;
+        let audio_target = std::net::SocketAddr::new(addr.ip(), data_port);
+
+        Ok(Self {
+            control,
+            _event: event,
+            audio_sock,
+            audio: AudioStreamHolder {
+                inner: sender::AudioStream::new(pairing.shk, 0x44415032),
+                remote: audio_target,
+            },
+            phase: Phase::Streaming,
+            session_id,
+        })
+    }
+
+    /// 推送一个未压缩 ALAC 帧（1412B）：AEAD 加密后 UDP 发往 dataPort。
+    pub async fn push_alac(&mut self, alac_frame: &[u8]) -> Result<(), String> {
+        if self.phase != Phase::Streaming {
+            return Err(format!("当前阶段 {:?} 不可推流", self.phase));
+        }
+        let packet = self.audio.inner.seal_alac(alac_frame)?;
+        self.audio_sock
+            .send_to(&packet, self.audio.remote)
+            .await
+            .map_err(|e| format!("UDP 发送失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 暂停：FLUSH（保留流）。
+    pub async fn pause(&mut self) -> Result<(), String> {
+        if !self.phase.can_advance(Phase::Flushed) {
+            return Err(format!("当前阶段 {:?} 不可 FLUSH", self.phase));
+        }
+        let cseq = self.control.next_cseq();
+        let req = RtspRequest::new("FLUSH", &format!("rtsp://{}", self.session_id), cseq);
+        let resp = self.control.send_request(&req).await?;
+        require_200(&resp, "FLUSH")?;
+        self.phase = Phase::Flushed;
+        Ok(())
+    }
+
+    /// 恢复：Flushed→Streaming（无需重建会话）。
+    pub fn resume(&mut self) -> Result<(), String> {
+        if !self.phase.can_advance(Phase::Streaming) {
+            return Err(format!("当前阶段 {:?} 不可恢复", self.phase));
+        }
+        self.phase = Phase::Streaming;
+        Ok(())
+    }
+
+    /// 音量：SET_PARAMETER volume（text/parameters）。
+    pub async fn set_volume(&mut self, percent: u32) -> Result<(), String> {
+        let db = super::super::volume_to_db(percent);
+        let cseq = self.control.next_cseq();
+        let req = RtspRequest::new("SET_PARAMETER", &format!("rtsp://{}", self.session_id), cseq)
+            .header("Content-Type", "text/parameters")
+            .body(format!("volume: {db:.1}\r\n").into_bytes(), "text/parameters");
+        let resp = self.control.send_request(&req).await?;
+        require_200(&resp, "SET_PARAMETER volume")
+    }
+
+    /// 结束：TEARDOWN {}（销毁流）。
+    pub async fn teardown(mut self) -> Result<(), String> {
+        let cseq = self.control.next_cseq();
+        let req = RtspRequest::new("TEARDOWN", &format!("rtsp://{}", self.session_id), cseq);
+        let resp = self.control.send_request(&req).await?;
+        require_200(&resp, "TEARDOWN")?;
+        self.phase = Phase::Torndown;
+        Ok(())
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+}
+
+fn require_200(resp: &RtspResponse, what: &str) -> Result<(), String> {
+    if resp.status_code == 200 {
+        Ok(())
+    } else {
+        Err(format!("{what} 返回 {}", resp.status_code))
+    }
+}

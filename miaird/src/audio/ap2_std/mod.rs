@@ -16,6 +16,7 @@ pub mod rtsp_crypto;
 pub mod tlv8;
 pub mod audio_aead;
 pub mod hap;
+pub mod orchestrator;
 pub mod pairing;
 pub mod plist;
 pub mod sender;
