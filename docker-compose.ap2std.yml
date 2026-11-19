@@ -1,0 +1,8 @@
+services:
+  miaird:
+    build:
+      context: .
+      dockerfile: miaird/Dockerfile.p1
+      network: host
+      args:
+        CARGO_FEATURES: ap2_std
