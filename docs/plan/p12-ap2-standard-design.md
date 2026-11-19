@@ -260,6 +260,26 @@ shairport-sync -c /etc/shairport-sync.conf --ap2 -v   # 日志开到 debug 抓�
 
 ---
 
+## 7.5 S3 实现记录：加密 RTSP 帧层（rtsp_crypto.rs）
+
+已实现 `miaird/src/audio/ap2_std/rtsp_crypto.rs`（9 单测全绿），关键 API：
+
+```rust
+derive_key(ek, salt, info) -> [u8; 32]           // HKDF-SHA512
+derive_control_keys(ek, salt) -> (write, read)   // Control-Write/Read-Encryption-Key
+KeyPair { seal_frame(&[u8]) -> [2B len][ct][16B tag], open_frame(...) }
+seal_message / open_message                       // 自动按 MAX_CHUNK=1024 分片
+```
+
+**双向 key 使用澄清（实现中确认，避免后续踩坑）**：`Control-Write-Encryption-Key` 与
+`Control-Read-Encryption-Key` 是**方向 key**，同一方向上收发双方共享同一个方向 key：
+- C→S 方向：controller 用 Write key 加密，accessory 用 Write key 解密；
+- S→C 方向：accessory 用 Read key 加密，controller 用 Read key 解密。
+
+不是"一端加密用 Write、另一端解密用 Read"——这样必然 tag 校验失败（S3 单测踩过）。
+event channel 的方向互换（报告 02 §5.3）是相对 accessory 视角的标签互换，
+实现 sender 时按"哪个方向用哪个 key"推导，不要机械照搬标签名。
+
 ## 8. 风险与未决问题（D 级明确标注）
 
 | 编号 | 风险 / 未决 | 等级 | 依据 / 处置 |

@@ -31,6 +31,8 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
 mod ap2;
+#[cfg(feature = "ap2_std")]
+pub mod ap2_std;
 mod classic;
 pub mod raop;
 

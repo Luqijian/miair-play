@@ -34,6 +34,12 @@ futures-util = { version = "=0.3.34", default-features = false, features = ["std
 image-webp = "0.2.4"
 jpeg-encoder = "0.6.1"
 
+[features]
+default = []
+# P12 标准 AP2 audio-only（HAP 配对 + 加密 RTSP + AEAD）。默认关闭，
+# 与私有 audio/ap2.rs 路径隔离；运行时另需 MIAIR_AP2_STD=1 门控。
+ap2_std = []
+
 [build-dependencies]
 cc = "1"
 
