@@ -337,31 +337,31 @@ async fn run_native_classic(
                             if let Err(e) = sender.close().await {
                                 log::warn!("原生 RAOP 旧会话 TEARDOWN 失败: {e}");
                             }
-                            // shairport 的 TEARDOWN 是异步收尾：立即重连会遇到
-                            // "another connection is already playing" → 453。
-                            // 退避重试最多 5 次（合计 ~3s），等待旧播放器停止。
+                            // shairport 的 TEARDOWN 是异步收尾：其
+                            // activity_monitor 约 10s 后才发 aend 并清 playing
+                            // 状态，期间新 ANNOUNCE 会被 453 拒绝。这里等待
+                            // 最多 ~15s、每秒重试一次，直到旧播放器释放。
                             let mut reconnected = None;
-                            for attempt in 1..=5 {
-                                tokio::time::sleep(Duration::from_millis(
-                                    300 * attempt as u64,
-                                ))
-                                .await;
+                            for attempt in 1..=15 {
+                                tokio::time::sleep(Duration::from_secs(1)).await;
                                 match native_connect(host, port).await {
                                     Ok(s) => {
                                         reconnected = Some(s);
                                         break;
                                     }
                                     Err(e) => {
-                                        log::warn!(
-                                            "原生 RAOP 重建会话第 {attempt}/5 次失败: {e}"
-                                        );
+                                        if attempt >= 9 {
+                                            log::warn!(
+                                                "原生 RAOP 重建会话第 {attempt}/15 次失败: {e}"
+                                            );
+                                        }
                                     }
                                 }
                             }
                             sender = match reconnected {
                                 Some(s) => s,
                                 None => {
-                                    log::warn!("原生 RAOP 重建会话最终失败（已重试 5 次）");
+                                    log::warn!("原生 RAOP 重建会话最终失败（已重试 15 次）");
                                     break;
                                 }
                             };
