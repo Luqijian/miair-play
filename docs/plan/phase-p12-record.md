@@ -16,16 +16,16 @@ goal: goal-8354756f
 
 | 维度 | 状态 |
 |---|---|
-| 协议原语层 | ✅ 完成，7 模块 / 108 单测全绿（`cargo test --offline --features ap2_std --lib`） |
+| 协议原语层 | ✅ 完成，9 模块 / 108 单测全绿（`cargo test --offline --features ap2_std --lib`） |
 | feature 门控 | `ap2_std`，**默认关**；默认构建 60 单测全绿，不受影响 |
 | 依赖 | 全部离线 vendored（chacha20poly1305 0.10.1 / chacha20 0.9.1 / poly1305 0.8.0 / srp 0.6.0 + num-*），无 OpenSSL / 网络依赖 |
-| S0 验收门（严格 AP2 接收端出声） | ⏳ 进行中：官方镜像 `mikebrady/shairport-sync:5.6.3` 已 pull、`-V` 确认内置 AirPlay2；尚未看到 AP2 连接/SETUP 日志 |
-| 编排层（7 步串接） | ❌ 未实现 |
-| event channel 保活 / PTP 同步 | ❌ 未实现 |
-| 真机端到端验证 | ❌ 未达成（依赖 S0） |
+| S0 验收环境（严格 AP2 接收端） | ✅ **PASS**：官方镜像 `mikebrady/shairport-sync:5.6.3`（内置 AirPlay2 + NQPTP），PTP timing + realtime ALAC type 96 控制面与 RTP 全通（pyatv 触发验证）；**前提 sender 必须发 `timingProtocol:"PTP"`** |
+| 编排层（7 步串接） | ✅ 完成 `orchestrator.rs`（pair-setup→加密 RTSP→GET info→SETUP#1→event+RECORD→SETUP#2→UDP ALAC 推送 + pause/resume/volume/teardown）；mock e2e 测试中 |
+| event channel 保活 / PTP 同步 | ⏳ event 通道已连（保活逻辑待接）；PTP 由接收端 NQPTP 提供，sender 只需声明 PTP |
+| 真机端到端验证（我们的 ALAC sender） | ⏳ 待做：S0 已通，需把编排层接到运行入口后打 shairport 5.6.3 |
 | 与 OutputCtrl 对接 / classic 式 `MIAIR_AP2_STD_NATIVE` 分支 | ❌ 未实现 |
 
-**结论：P12 尚未完成，不能宣告通过。**
+**结论：P12 协议栈 + 编排层 + S0 验收环境均就绪，剩运行时对接与真机验证。**
 
 ## 2. 已完成模块（按提交顺序）
 
@@ -42,6 +42,8 @@ goal: goal-8354756f
 | `935f0ce` | `hap.rs` | **修 bug**：`HapSetupResult.expected_m2` 之前是 client proof 占位；改为保存 `SrpClientVerifier` + `verify_m4()` 委托 `verify_server()`，新增真 M4 通过/错误 M4 拒绝测试 | +1 |
 | `3b031fb` | `transport.rs` | S5 网络层：`EncryptedSession{connect/from_stream/send_request}`、帧边界读写、多帧响应重组（Content-Length）；mock TcpListener 加密帧交互 | 1 |
 | `6f87c0c` | `pairing.rs` | S5 HAP transient pair-setup M1→M4 over HTTP/TLV8；mock accessory 真 SRP 握手 + 错误 PIN 拒绝 | 3 |
+| `c8a483b` | `orchestrator.rs` | S5 七步编排：`establish()` 串起全部步骤 + `push_alac/pause/resume/set_volume/teardown` | — |
+| `f49e21a` | `sender.rs`/`orchestrator.rs` | S0 校准：`timingProtocol` 可配置、**默认 PTP**（shairport 5.6.3 拒绝 Ntp→501） | — |
 
 ## 3. 关键协议事实（已核实 + 来源）
 
@@ -64,31 +66,52 @@ goal: goal-8354756f
 6. **RECORD 顺序待定**：owntone 序 `session SETUP→RECORD→SETUP(stream)`，
    pyatv 相反（见 `docs/drafts/11-airplay-senders.md`）；接收端宽容度未验证，须 S0 抓包定案。
 
-## 4. S0 验收门进展与约束
+## 4. S0 验收门结论（PASS，含关键校准）
 
-- **关键突破**：服务器 `--network host` 下 DNS 正常（bridge 下 `--dns 114/223.5.5.5` 全失败）；
-  宿主 `/etc/resolv.conf` nameserver=127.0.0.1。
+- **网络**：服务器 `--network host` 下 DNS 正常（bridge 下 `--dns 114/223.5.5.5` 全失败）；
+  宿主 `/etc/resolv.conf` nameserver=127.0.0.1。5353 用 host 网络 + 容器自带 avahi
+  （`ENABLE_AVAHI=1`）共存（多个 avahi 实例 SO_REUSEPORT 无报错）。
 - **镜像路线**：放弃源码编译（apt 源仅 3.3.8 = AirPlay1），
   直接 pull `mikebrady/shairport-sync:5.6.3`，`-V` 输出
   `5.6.3-dirty-AirPlay2-smi11-OpenSSL-Avahi-...-stdout-pipe-soxr`，确认内置 AP2，
-  镜像自带 nqptp + avahi + dbus + run.sh。
+  镜像自带 nqptp + avahi + dbus + run.sh。容器 `sp-ap2b` Up，TCP 7000 LISTEN、
+  UDP 319/320 由 nqptp 绑定，`avahi-browse` 见 `P12S0Recv._raop._tcp`。
 - **用户指示（m03548）**：容器体积限制取消、上层容器可换，优先保功能。
-- **待解决**：host 已有 avahi / miaird 占用 5353，端口规划需避冲突；
-  容器启动后确认是否出现 AP2 连接 / SETUP 日志。子代理 `p12-s0-env` 专攻，
-  结果写入 `docs/plan/p12-s0-environment.md`。
+
+### S0 关键校准（直接决定发送端实现）
+
+1. **`timingProtocol` 必须是 `"PTP"`**（提交 `f49e21a` 已默认改 PTP）：
+   NTP 路径在 shairport 5.6.3 上硬性失败——
+   `rtsp.c:2658 ntp stream handling is not implemented!` → SETUP 501，无 RECORD/RTP。
+   pyatv 0.18 硬编码 `"timingProtocol":"NTP"`（`pyatv/protocols/raop/protocols/airplayv2.py:61`），
+   无公开 PTP 开关；运行时改写为 PTP 后 `stream_file()` 成功。
+2. **PTP 无需 `timingPeerInfo`**：接收端日志 `rtsp.c:2653 SETUP: PTP setup -- no timingPeerInfo plist.`
+   （不再 501）。报告 02 §6.3「PTP 时 timingPeerInfo/timingPeerList 必填」的口径
+   对 shairport 5.6.3 不成立（C 级校准，仅对该接收端；Apple 设备仍可能要求）。
+   → 当前 `setup_session_body_timing` 不臆造 timingPeerInfo 是正确的。
+3. **realtime ALAC type 96 全通**：改写 PTP 后第二个 SETUP 收到
+   `"type":96,"ct":1,"sr":44100,"spf":352` 的 stream，RTP 包持续到达（1408B/包），
+   直到 `TEARDOWN (AP2 PTP)`。
+4. **pyatv 的解码错误是发送端限制，非接收端问题**：
+   `player.c:1358 error -1094995529 during decoding` 因 pyatv SETUP 声明 ALAC
+   却发裸 PCM（`airplayv2.py:134 "ct":1`），接收端按 ALAC 解码自然失败。
+   我们的 sender 用 `AudioStream::seal_alac` 发真 ALAC 帧，不受此限——但需真机验证。
+
+环境文档：`docs/plan/p12-s0-environment.md`（p12-s0-env 产出）。
 
 ## 5. 下一步（按优先级）
 
-1. **S0 收敛**（阻塞中）：等 `p12-s0-env` 回报；若 AP2 接收端出声 → 做 sender↔接收端真机验证。
-2. **编排层**：新建 `ap2_std/orchestrator.rs`，把 S5 各原语串成 7 步：
-   `connect → pair_setup(M1–M4) → GET /info → SETUP#1 → 连 eventPort → RECORD → SETUP#2 → RTP 推送`；
-   用 mock accessory 做端到端集成测试（不依赖真机）。
-3. **event channel 保活**：解密接收端 `POST /command`(updateInfo) 并回 200（否则 25–30s 拆会话）；
+1. **编排层 mock e2e**：子代理 `p12-orch-test` 正在写 `miaird/tests/ap2_orchestrator_e2e.rs`
+   （mock accessory 完整 7 步 + UDP RTP 包校验），回收并提交。
+2. **OutputCtrl 运行时对接**：仿 classic 的 `MIAIR_CLASSIC_NATIVE` 分支，
+   加 `MIAIR_AP2_STD_NATIVE=1` → `run_native_ap2_std(host, port, pcm_rx, ctl)`；
+   48k PCM→44.1k（复用 `Resampler`）+ 未压缩 ALAC 帧（复用 `raop.rs::alac_uncompressed_frame`，
+   1408B PCM→1412B ALAC）+ `OrchestratedSession::push_alac`；音量/暂停/恢复/停止走 OutputCtrl。
+3. **真机门禁**（S0 已通）：手机投送 → 标准 AP2 会话 → shairport 5.6.3 出声/音量/暂停/进度/封面；
+   `shairport-sync -o stdout` 的 PCM 增长 + 日志核对 `PTP setup` / `type:96` / 无解码错误。
+4. **event channel 保活**：解密接收端 `POST /command`(updateInfo) 并回 200（否则 25–30s 拆会话）；
    events key = HKDF over pair-verify secret 且收发交换（报告 02 §6.4，B）。
-4. **PTP/NTP 同步**：`timingProtocol`（setup_session_body 已填 `"Ntp"`）；
-   PTP 精度真机未测（报告 02 §9，D）。
-5. **OutputCtrl 对接**：仿 classic 的 `MIAIR_CLASSIC_NATIVE` 分支，加 `MIAIR_AP2_STD_NATIVE`。
-6. **D10 镜像 tag + 真机门禁**：按 P8–P11 惯例写 `docs/plan/calibration.md` 补测表 + 真机验收。
+5. **D10 镜像 tag + 阶段门禁记录**：按 P8–P11 惯例写 `docs/plan/calibration.md` 补测表 + 真机验收。
 
 ## 6. 回滚
 
