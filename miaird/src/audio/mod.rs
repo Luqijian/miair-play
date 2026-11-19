@@ -32,6 +32,7 @@ use tokio::sync::{mpsc, watch};
 
 mod ap2;
 mod classic;
+pub mod raop;
 
 pub use ap2::{probe_ap2, run_ap2_output, Ap2Sender};
 pub use classic::run_classic_output;
@@ -94,7 +95,7 @@ impl OutputCtl {
 }
 
 /// 线性百分比 → AirPlay 音量 dB（-144 为静音，0 为最大）。
-fn volume_to_db(percent: u32) -> f64 {
+pub(crate) fn volume_to_db(percent: u32) -> f64 {
     let percent = percent.min(100);
     if percent == 0 {
         -144.0

@@ -23,6 +23,12 @@ pub async fn run_classic_output(
         Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(5000)),
         None => (target.to_string(), 5000),
     };
+
+    // P11：原生 Rust RAOP 发送端（`MIAIR_CLASSIC_NATIVE=1`）。保留上面的
+    // `raop_play` 子进程路径作为一版 fallback（D2a 金丝雀策略）。
+    if std::env::var("MIAIR_CLASSIC_NATIVE").as_deref() == Ok("1") {
+        return run_native_classic(&host, port, pcm_rx, ctl).await;
+    }
     // `-a`（ALAC）是 AirPlay 标准编码，真机兼容性最好。实测（2026-11-17）：
     // shairport-sync 3.3.8 下 ALAC 与 L16 均精确还原（440Hz 探测比值 =1.0000，
     // 音乐互相关 0.78）；shairport 4.x 接收端对 L16 直接 fatal（could not
@@ -250,3 +256,159 @@ pub async fn run_classic_output(
     Ok(())
 }
 
+
+// ---------------------------------------------------------------------------
+// P11：原生 Rust classic RAOP 发送端（MIAIR_CLASSIC_NATIVE=1）
+// ---------------------------------------------------------------------------
+
+/// 352 帧 × 2ch × 16bit = 1408 字节 PCM（对应 1412 字节未压缩 ALAC 帧）。
+const NATIVE_FRAME_BYTES: usize = 1408;
+/// 暂停超过该阈值后接收端会拆掉 RAOP 会话，恢复时需重建（与 raop_play 路径一致）。
+const NATIVE_PAUSE_RESTART: Duration = Duration::from_secs(6);
+
+async fn native_connect(host: &str, port: u16) -> Result<super::raop::RaopSender, String> {
+    let opts = super::raop::RaopOptions {
+        host: host.to_string(),
+        port,
+        local_ip: None,
+        dacp_id: None,
+        active_remote: None,
+    };
+    super::raop::RaopSender::connect(opts)
+        .await
+        .map_err(|e| format!("原生 RAOP 连接 {host}:{port} 失败: {e}"))
+}
+
+async fn run_native_classic(
+    host: &str,
+    port: u16,
+    mut pcm_rx: mpsc::Receiver<Vec<u8>>,
+    mut ctl: watch::Receiver<OutputCtrl>,
+) -> Result<(), String> {
+    let mut sender = native_connect(host, port).await?;
+    log::info!("classic RAOP 原生发送端已连接 → {host}:{port}（无 raop_play 子进程）");
+
+    let mut resampler = Resampler::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut paused = false;
+    let mut paused_at: Option<Instant> = None;
+    let mut first = true;
+    let mut sent_frames: u64 = 0;
+    let mut applied_volume = ctl.borrow().volume;
+
+    let mut last_meta: Option<(String, String, String, u64)> = None;
+    let mut last_art: u64 = 0;
+    let mut last_progress: Option<Instant> = None;
+
+    let mut meta_tick = tokio::time::interval(Duration::from_millis(500));
+    meta_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = ctl.changed() => {
+                let state = ctl.borrow().clone();
+                if state.stop {
+                    log::info!("classic 原生输出收到 Close：收尾退出");
+                    break;
+                }
+                if let Some(vol) = state.volume {
+                    if Some(vol) != applied_volume {
+                        let db = super::volume_to_db(vol);
+                        if let Err(e) = sender.set_volume(db).await {
+                            log::warn!("原生 RAOP 音量下发失败: {e}");
+                        } else {
+                            log::info!("classic 原生音量已同步: {vol}% ({db:.1} dB)");
+                            applied_volume = Some(vol);
+                        }
+                    }
+                }
+                if state.paused != paused {
+                    paused = state.paused;
+                    if paused {
+                        paused_at = Some(Instant::now());
+                        log::info!("classic RAOP 暂停（原生：停送帧，会话保持）");
+                    } else {
+                        let gap = paused_at.take().map(|t| t.elapsed()).unwrap_or_default();
+                        log::info!("classic RAOP 恢复（原生，暂停 {}ms）", gap.as_millis());
+                        if gap >= NATIVE_PAUSE_RESTART {
+                            sender = match native_connect(host, port).await {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    log::warn!("原生 RAOP 重建会话失败: {e}");
+                                    break;
+                                }
+                            };
+                            pending.clear();
+                            last_meta = None;
+                            last_art = 0;
+                            last_progress = None;
+                            applied_volume = None;
+                            log::info!("classic RAOP 已重建会话（原生，长暂停后恢复）");
+                        }
+                    }
+                }
+            }
+            chunk = pcm_rx.recv() => {
+                let Some(chunk) = chunk else { break };
+                if paused {
+                    continue;
+                }
+                pending.extend_from_slice(&resampler.feed(&chunk));
+                while pending.len() >= NATIVE_FRAME_BYTES {
+                    let frame: Vec<u8> = pending.drain(..NATIVE_FRAME_BYTES).collect();
+                    if let Err(e) = sender.write_frames(&frame).await {
+                        log::warn!("原生 RAOP 写帧失败: {e}");
+                        return Err(format!("原生 RAOP 写帧失败: {e}"));
+                    }
+                    sent_frames += 1;
+                    if first {
+                        first = false;
+                        log::info!("classic RAOP 原生首个 PCM 帧已推送（{} 帧累计）", sent_frames);
+                    }
+                }
+            }
+            _ = meta_tick.tick() => {
+                let Some(info) = crate::web::media_info() else { continue };
+                if !info.is_meaningful() {
+                    continue;
+                }
+                let dur_ms = info.duration_secs * 1000;
+                let key = (info.title.clone(), info.artist.clone(), info.album.clone(), dur_ms);
+                if last_meta.as_ref() != Some(&key) {
+                    if let Err(e) = sender
+                        .set_metadata(&info.title, &info.artist, &info.album, dur_ms)
+                        .await
+                    {
+                        log::warn!("原生 RAOP 元数据下发失败: {e}");
+                    } else {
+                        last_meta = Some(key);
+                    }
+                }
+                if let Some(art) = crate::artwork::snapshot() {
+                    if art.version != last_art && !art.bytes.is_empty() {
+                        if let Err(e) = sender.set_artwork(&art.bytes).await {
+                            log::warn!("原生 RAOP 封面上传失败: {e}");
+                        } else {
+                            last_art = art.version;
+                        }
+                    }
+                }
+                if last_progress.map(|t| t.elapsed() >= Duration::from_secs(1)).unwrap_or(true) {
+                    last_progress = Some(Instant::now());
+                    let pos_ms = info.position_secs as u128 * 1000
+                        + info.updated.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+                    if let Err(e) = sender.set_progress(0, pos_ms as u64, dur_ms).await {
+                        log::warn!("原生 RAOP 进度下发失败: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    if let Err(e) = sender.teardown().await {
+        log::warn!("原生 RAOP TEARDOWN 失败: {e}");
+    }
+    log::info!("classic RAOP 原生输出结束，共推送 {sent_frames} 帧");
+    Ok(())
+}

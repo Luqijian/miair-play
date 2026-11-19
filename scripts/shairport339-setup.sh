@@ -12,6 +12,7 @@ docker run -d --name shairport339 --network host --restart no \
   -c "sed -i 's|deb.debian.org|mirrors.aliyun.com|g; s|security.debian.org|mirrors.aliyun.com|g' /etc/apt/sources.list.d/debian.sources \
    && apt-get update -qq \
    && apt-get install -y -qq --no-install-recommends shairport-sync socat dbus avahi-daemon \
+   && mkdir -p /run/dbus /run/avahi-daemon \
    && rm -f /run/dbus/dbus.pid /run/avahi-daemon/pid \
    && dbus-uuidgen --ensure && dbus-daemon --system \
    && avahi-daemon --daemonize --no-chroot \
