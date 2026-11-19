@@ -10,3 +10,5 @@
 //! - [ ] S2 hap.rs / S4 plist.rs / S5 sender.rs / S6 alac+aead / S7 OutputCtrl
 
 pub mod rtsp_crypto;
+pub mod tlv8;
+pub mod audio_aead;
