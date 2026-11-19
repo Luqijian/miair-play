@@ -63,3 +63,17 @@ confidence-rules: A=源码/官方直接证实；B=真机/多源证实；C=单源
 | Close | 未单独测（投送结束=手机断开 3 TCP，走既有收尾） | — | — | P10 后补测 |
 
 > 手机状态判读：`dumpsys media_session` state 值与实际不符，以服务器 wav 增长 + SHIELD `dumpsys audio` player 生命周期为准。
+
+## 7. P11 原生 RAOP 补测（2026-11-19 21:55–21:58，Mi 10 Pro → shairtest/shairport 3.3.8）
+
+P11 以原生 Rust RAOP 发送端（`MIAIR_CLASSIC_NATIVE=1`，无 `raop_play` 子进程）复测，策略与上表（子进程路径的"长暂停重建会话"）不同：暂停期间改为**静音保活**，恢复时 FLUSH，彻底不做 teardown/reconnect。详细阶段记录见 `docs/plan/phase-p11-record.md`。
+
+| 项 | 服务器日志 / 证据 | 结论 |
+| --- | --- | --- |
+| 长暂停恢复策略 | `classic RAOP 恢复（原生，暂停 18247ms）`；无 453/Unauthorized/重建/失败；PCM 尾部 6274 非静音采样 | **静音保活通过**，取代子进程重建方案 ✅ |
+| 暂停保活 | 静音帧持续写入（PCM 5508972→6918380），`classic RAOP 暂停（原生：停送帧，会话保持）` | ✅ |
+| SetVolume（P11 补测） | `MiPlay SetVolume: 44%` + `classic 原生音量已同步: 44% (-7.1 dB)` | 20·log10 曲线生效 ✅ |
+| SetPosition | 每秒 `SetPosition ... 解析ms=...`（85987→104986ms 连续） | 推送正常；classic `progress: 0/cur/dur` 单位=ms 已证，AP2 时基仍 D-待测 |
+| 封面/元数据 | `mArt(14801)`→`封面已转码 WebP→JPEG (363×363, 10KB→22KB)`→`封面已获取 (22KB)` | ✅ |
+
+> 关键教训：`ANNOUNCE 453` 竞争无法靠 teardown+退避重试解决（5 次/15 次/shutdown/静默均失败）；静音保活从根上消除竞争。播放器状态以真实 PCM 内容（非静音采样计数）判定，而非仅看文件大小。
