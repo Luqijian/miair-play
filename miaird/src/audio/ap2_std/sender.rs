@@ -143,9 +143,20 @@ pub struct RtspResponse {
 }
 
 impl RtspResponse {
-    /// 解析一条 RTSP 响应。`body_len` 为已知 body 长度（加密帧层已按 Content-Length 收齐）。
+    /// 解析一条 RTSP 响应。
+    ///
+    /// **只对 header 段做 UTF-8 解码**：body 常为二进制 bplist00（dict marker 0xDx、
+    /// Real 字节等），对整个响应做 from_utf8 必然失败（E2E 实测 step4 GET /info 触发）。
     pub fn parse(raw: &[u8]) -> Result<Self, String> {
-        let text = std::str::from_utf8(raw).map_err(|e| format!("RTSP 响应非 UTF-8: {e}"))?;
+        // 字节级定位 header 结束（\r\n\r\n），只把该段解码为 UTF-8。
+        let head_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|i| i + 4)
+            .unwrap_or(raw.len());
+        let head = std::str::from_utf8(&raw[..head_end])
+            .map_err(|e| format!("RTSP 响应头非 UTF-8: {e}"))?;
+        let text = head;
         let mut lines = text.split("\r\n");
         let status = lines.next().ok_or("缺少状态行")?;
         let mut parts = status.splitn(3, ' ');
@@ -167,16 +178,8 @@ impl RtspResponse {
                 headers.push((k.trim().into(), v.trim().into()));
             }
         }
-        // body 起点 = 首个空行 (\r\n\r\n) 之后；用字节索引避免 UTF-8 字符长度误差。
-        let body_start = text
-            .find("\r\n\r\n")
-            .map(|i| i + 4)
-            .unwrap_or(raw.len().min(text.len()));
-        let body = if body_start <= raw.len() {
-            raw[body_start..].to_vec()
-        } else {
-            Vec::new()
-        };
+        // body = header 之后的原始字节（可为二进制 bplist，不解码）。
+        let body = raw.get(head_end..).unwrap_or_default().to_vec();
         Ok(Self {
             status_code: code,
             headers,
