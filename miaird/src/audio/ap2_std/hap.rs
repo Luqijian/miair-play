@@ -48,7 +48,7 @@ impl HapPairSetup {
         self.client.compute_a_pub(&a).to_bytes_be()
     }
 
-    /// M1 → M3：用收到的 salt + B public 计算 client proof（M3）与 64B shared secret S。
+    /// M1 → M3：用收到的 salt + B public 计算 client proof（M3）与 384B shared secret S。
     ///
     /// 返回 `(proof_m3, shared_secret_be)`；shared_secret 384B，需再经 HKDF 派生实际会话密钥。
     pub fn process_challenge(
@@ -64,10 +64,13 @@ impl HapPairSetup {
         Ok((verifier.proof().to_vec(), verifier.key().to_vec()))
     }
 
-    /// server proof 校验（M4）：用 client 侧 verifier 的预期 M2 比对收到的 M2。
+    /// M1 → M3 + 预期 M4：用收到的 salt + B public 计算 client proof（M3）、
+    /// 预期 server proof（M2）与 384B shared secret S。
     ///
-    /// `srp` crate 的 `SrpClientVerifier` 同时含 m1/m2/key；为支持分阶段调用，
-    /// 这里把预期 m2 也一并返回给调用方暂存。
+    /// `srp::SrpClientVerifier::proof()` 返回的是 M1(=HAP M3)，M2 需由
+    /// `srp::utils::compute_m2(a_pub, m1, key)` 显式重算——之前版本误把
+    /// client proof 当 expected_m2 占位，已修正。调用方用
+    /// [`HapSetupResult::verify_m4`] 校验接收端回的 M4。
     pub fn process_challenge_with_m2(
         &self,
         salt: &[u8],
@@ -78,10 +81,12 @@ impl HapPairSetup {
             .client
             .process_reply(&self.a, HAP_USERNAME, pin, salt, b_pub)
             .map_err(|e| format!("SRP process_reply 失败: {e:?}"))?;
+        let proof_m3 = verifier.proof().to_vec();
+        let shared_secret = verifier.key().to_vec();
         Ok(HapSetupResult {
-            proof_m3: verifier.proof().to_vec(),
-            expected_m2: verifier.proof().to_vec(), // 占位，真实 m2 由 verifier.proof() 返回的是 m1
-            shared_secret: verifier.key().to_vec(),
+            proof_m3,
+            shared_secret,
+            verifier,
         })
     }
 }
@@ -90,10 +95,19 @@ impl HapPairSetup {
 pub struct HapSetupResult {
     /// 发给 accessory 的 M3（client proof，TLV type 0x04）。
     pub proof_m3: Vec<u8>,
-    /// 校验 accessory M4 所用的预期 server proof。
-    pub expected_m2: Vec<u8>,
     /// 384B shared secret S = g^(ab) mod N（HKDF 输入）。
     pub shared_secret: Vec<u8>,
+    /// 保留 SRP verifier 以校验 accessory 的 M4（server proof）。
+    verifier: srp::client::SrpClientVerifier<Sha512>,
+}
+
+impl HapSetupResult {
+    /// 校验 accessory 回的 M4（server proof，HAP TLV type 0x04 in M4）。
+    pub fn verify_m4(&self, m4: &[u8]) -> Result<(), String> {
+        self.verifier
+            .verify_server(m4)
+            .map_err(|e| format!("HAP M4 server proof 校验失败: {e:?}"))
+    }
 }
 
 /// HAP 会话密钥派生（HAP §5.6.5）：K = HKDF-SHA512(S, "Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info")。
@@ -173,6 +187,36 @@ mod tests {
         let (m2, secret) = full_handshake(b"3939");
         assert_eq!(m2.len(), 64); // SHA-512 proof
         assert_eq!(secret.len(), 384);
+    }
+
+    #[test]
+    fn m4_server_proof_verification() {
+        // 用 process_challenge_with_m2 + verify_m4 完整走一遍 M1→M4，
+        // 确认之前「expected_m2=client proof」的占位 bug 已修。
+        let salt = b"0123456789abcdef0123456789abcdef";
+        let b_priv = [0x42u8; 32];
+        let pin = b"3939";
+        let client = SrpClient::<Sha512>::new(&G_3072);
+        let identity = SrpClient::<Sha512>::compute_identity_hash(HAP_USERNAME, pin);
+        let x = SrpClient::<Sha512>::compute_x(&identity, salt);
+        let v = client.compute_v(&x);
+        let server = SrpServer::<Sha512>::new(&G_3072);
+        let b_pub = server.compute_public_ephemeral(&b_priv, &v.to_bytes_be());
+
+        let mut rng = StdRng::seed_from_u64(99);
+        let controller = HapPairSetup::start(&mut rng);
+        let result = controller
+            .process_challenge_with_m2(salt, &b_pub, pin)
+            .unwrap();
+
+        let server_verifier = server
+            .process_reply(&b_priv, &v.to_bytes_be(), &controller.a_pub())
+            .unwrap();
+        server_verifier.verify_client(&result.proof_m3).unwrap();
+        let m2 = server_verifier.proof().to_vec();
+
+        assert!(result.verify_m4(&m2).is_ok(), "真 M4 应通过校验");
+        assert!(result.verify_m4(b"wrong proof").is_err(), "错误 M4 应拒绝");
     }
 
     #[test]
