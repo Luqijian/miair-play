@@ -36,6 +36,23 @@ pub struct SessionIdentity {
     pub eiv: [u8; 16],
 }
 
+/// 会话建立选项。
+#[derive(Debug, Clone)]
+pub struct EstablishOptions<'a> {
+    /// HAP PIN（默认 3939）。
+    pub pin: &'a [u8],
+    /// timingProtocol：`"PTP"`（严格 AP2 接收端，如 shairport-sync 5.6.3）
+    /// 或 `"Ntp"`（legacy/Apple 设备回退）。
+    pub timing_protocol: &'a str,
+}
+
+impl Default for EstablishOptions<'_> {
+    fn default() -> Self {
+        // S0 校准：严格 AP2 接收端拒绝 Ntp（501），默认改 PTP。
+        Self { pin: b"3939", timing_protocol: "PTP" }
+    }
+}
+
 /// 建立完成的编排会话：持有控制通道、event 通道、音频 UDP socket 与状态机。
 pub struct OrchestratedSession {
     control: EncryptedSession,
@@ -57,8 +74,17 @@ impl OrchestratedSession {
     pub async fn establish(
         host: &str,
         port: u16,
-        pin: &[u8],
         identity: &SessionIdentity,
+    ) -> Result<Self, String> {
+        Self::establish_with(host, port, identity, EstablishOptions::default()).await
+    }
+
+    /// 可配置 timingProtocol 的建立流程（S0 校准后默认 PTP）。
+    pub async fn establish_with(
+        host: &str,
+        port: u16,
+        identity: &SessionIdentity,
+        options: EstablishOptions<'_>,
     ) -> Result<Self, String> {
         // 步 1+2：TCP 连 + pair-setup M1→M4
         let addr = tokio::net::lookup_host((host, port))
@@ -70,7 +96,7 @@ impl OrchestratedSession {
             .await
             .map_err(|_| "[step1] TCP 连接超时".to_string())?
             .map_err(|e| format!("[step1] TCP 连接失败: {e}"))?;
-        let pairing: Pairing = pairing::pair_setup(&mut plain, pin)
+        let pairing: Pairing = pairing::pair_setup(&mut plain, options.pin)
             .await
             .map_err(|e| format!("[step2] pair-setup 失败: {e}"))?;
 
@@ -100,7 +126,7 @@ impl OrchestratedSession {
             source_version: &identity.source_version,
             eiv: identity.eiv,
         };
-        let setup1_body = sender::setup_session_body(&params);
+        let setup1_body = sender::setup_session_body_timing(&params, options.timing_protocol);
         let cseq = control.next_cseq();
         let req = RtspRequest::new("SETUP", &session_uri, cseq)
             .header("Transport", "RTP/AVP/UDP;unicast")

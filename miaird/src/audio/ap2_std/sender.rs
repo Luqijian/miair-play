@@ -229,7 +229,25 @@ pub struct SessionSetupParams<'a> {
 }
 
 /// 构造 SETUP#1 的 bplist body（`et=0` 省略 ekey，设计稿 §3.5）。
+/// 默认 Ntp（保持 golden vector 兼容）；严格 AP2 接收端用
+/// [`setup_session_body_timing`] 切到 PTP。
 pub fn setup_session_body(p: &SessionSetupParams<'_>) -> Vec<u8> {
+    setup_session_body_timing(p, "Ntp")
+}
+
+/// 可配置 `timingProtocol` 的 SETUP#1 body。
+///
+/// # S0 校准（2026-11-19）
+/// 官方 `mikebrady/shairport-sync:5.6.3` 实测**拒绝 `timingProtocol:"Ntp"`**
+/// （`ntp stream handling is not implemented!` → SETUP 501）。报告 02 §7.5
+/// 亦指出 AP2 正确路径是 PTP（bit41）。因此严格 AP2 接收端须传 `"PTP"`。
+///
+/// # 待校准缺口
+/// PTP 时 `timingPeerInfo`/`timingPeerList` 必填（报告 02 §6.3，A），
+/// 其精确二进制格式（ID 是 UUID string 还是 16B data、Addresses 数组结构）
+/// 待 p12-s0-env 抓包定案；本函数暂只切 `timingProtocol` 字符串，
+/// 不臆造 timingPeerInfo 结构（避免编造）。
+pub fn setup_session_body_timing(p: &SessionSetupParams<'_>, protocol: &str) -> Vec<u8> {
     use PlistValue::*;
     let entries = vec![
         ("deviceID".into(), Str(p.device_id.into())),
@@ -245,7 +263,7 @@ pub fn setup_session_body(p: &SessionSetupParams<'_>) -> Vec<u8> {
         ("macAddress".into(), Str(p.mac_address.into())),
         ("eiv".into(), Data(p.eiv.to_vec())),
         ("et".into(), Int(0)),
-        ("timingProtocol".into(), Str("Ntp".into())),
+        ("timingProtocol".into(), Str(protocol.into())),
     ];
     plist::to_bplist(&Dict(entries))
 }
