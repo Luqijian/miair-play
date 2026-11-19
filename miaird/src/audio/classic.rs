@@ -337,10 +337,31 @@ async fn run_native_classic(
                             if let Err(e) = sender.close().await {
                                 log::warn!("原生 RAOP 旧会话 TEARDOWN 失败: {e}");
                             }
-                            sender = match native_connect(host, port).await {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    log::warn!("原生 RAOP 重建会话失败: {e}");
+                            // shairport 的 TEARDOWN 是异步收尾：立即重连会遇到
+                            // "another connection is already playing" → 453。
+                            // 退避重试最多 5 次（合计 ~3s），等待旧播放器停止。
+                            let mut reconnected = None;
+                            for attempt in 1..=5 {
+                                tokio::time::sleep(Duration::from_millis(
+                                    300 * attempt as u64,
+                                ))
+                                .await;
+                                match native_connect(host, port).await {
+                                    Ok(s) => {
+                                        reconnected = Some(s);
+                                        break;
+                                    }
+                                    Err(e) => {
+                                        log::warn!(
+                                            "原生 RAOP 重建会话第 {attempt}/5 次失败: {e}"
+                                        );
+                                    }
+                                }
+                            }
+                            sender = match reconnected {
+                                Some(s) => s,
+                                None => {
+                                    log::warn!("原生 RAOP 重建会话最终失败（已重试 5 次）");
                                     break;
                                 }
                             };
