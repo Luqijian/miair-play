@@ -263,8 +263,13 @@ pub async fn run_classic_output(
 
 /// 352 帧 × 2ch × 16bit = 1408 字节 PCM（对应 1412 字节未压缩 ALAC 帧）。
 const NATIVE_FRAME_BYTES: usize = 1408;
-/// 暂停超过该阈值后接收端会拆掉 RAOP 会话，恢复时需重建（与 raop_play 路径一致）。
-const NATIVE_PAUSE_RESTART: Duration = Duration::from_secs(6);
+/// 暂停保活间隔：暂停期间持续发静音帧，保持 RAOP 会话活跃。
+/// 目的：shairport 等接收端是单会话独占，一旦停流会释放会话，
+/// 恢复时新 ANNOUNCE 会被 453 拒绝；用静音保活避免 teardown/reconnect 竞争。
+const NATIVE_PAUSE_KEEPALIVE: Duration = Duration::from_millis(100);
+/// 每组静音帧大小：100ms × 44100 samples/s × 2ch × 2B ≈ 17640B，
+/// 取 14 个完整 ALAC 帧（1408B/帧）。
+const NATIVE_SILENCE_BYTES: usize = NATIVE_FRAME_BYTES * 14;
 
 async fn native_connect(host: &str, port: u16) -> Result<super::raop::RaopSender, String> {
     let opts = super::raop::RaopOptions {
@@ -302,6 +307,8 @@ async fn run_native_classic(
 
     let mut meta_tick = tokio::time::interval(Duration::from_millis(500));
     meta_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut pause_tick = tokio::time::interval(NATIVE_PAUSE_KEEPALIVE);
+    pause_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
@@ -331,47 +338,25 @@ async fn run_native_classic(
                     } else {
                         let gap = paused_at.take().map(|t| t.elapsed()).unwrap_or_default();
                         log::info!("classic RAOP 恢复（原生，暂停 {}ms）", gap.as_millis());
-                        if gap >= NATIVE_PAUSE_RESTART {
-                            // 先拆旧会话：shairport/AirCast 单会话独占，未
-                            // TEARDOWN 时新 ANNOUNCE 会被拒（shairport 回 453）。
-                            if let Err(e) = sender.close().await {
-                                log::warn!("原生 RAOP 旧会话 TEARDOWN 失败: {e}");
-                            }
-                            // shairport 的 TEARDOWN 是异步收尾：其
-                            // activity_monitor 约 10s 后才发 aend 并清 playing
-                            // 状态，期间新 ANNOUNCE 会被 453 拒绝。这里等待
-                            // 最多 ~15s、每秒重试一次，直到旧播放器释放。
-                            let mut reconnected = None;
-                            for attempt in 1..=15 {
-                                tokio::time::sleep(Duration::from_secs(1)).await;
-                                match native_connect(host, port).await {
-                                    Ok(s) => {
-                                        reconnected = Some(s);
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        if attempt >= 9 {
-                                            log::warn!(
-                                                "原生 RAOP 重建会话第 {attempt}/15 次失败: {e}"
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            sender = match reconnected {
-                                Some(s) => s,
-                                None => {
-                                    log::warn!("原生 RAOP 重建会话最终失败（已重试 15 次）");
-                                    break;
-                                }
-                            };
-                            pending.clear();
-                            last_meta = None;
-                            last_art = 0;
-                            last_progress = None;
-                            applied_volume = None;
-                            log::info!("classic RAOP 已重建会话（原生，长暂停后恢复）");
+                        // 会话全程由静音保活托住，无需 teardown/reconnect。
+                        // FLUSH 丢掉接收端缓冲里的静音帧，让真实音频立即续上。
+                        pending.clear();
+                        if let Err(e) = sender.flush().await {
+                            log::warn!("原生 RAOP 恢复 FLUSH 失败: {e}");
                         }
+                        last_meta = None;
+                        last_art = 0;
+                        last_progress = None;
+                        applied_volume = None;
+                    }
+                }
+            }
+            _ = pause_tick.tick() => {
+                if paused {
+                    // 静音保活：暂停期间发静音帧维持会话，接收端听感即"暂停"。
+                    let silence = vec![0u8; NATIVE_SILENCE_BYTES];
+                    if let Err(e) = sender.write_frames(&silence).await {
+                        log::warn!("原生 RAOP 暂停保活发送失败: {e}");
                     }
                 }
             }
