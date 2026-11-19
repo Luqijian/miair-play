@@ -4,6 +4,11 @@
 FROM rust:1.83-slim AS builder
 WORKDIR /build
 
+# P12 标准 AP2（ap2_std feature）默认关闭；真机门禁用
+# `docker build --build-arg CARGO_FEATURES=ap2_std` 打开。
+# 空值对 cargo 等价无 feature，不影响 0.3.0 默认构建。
+ARG CARGO_FEATURES=""
+
 # iStoreOS 仅 ~4GB 内存：默认并行 rustc 会耗尽内存疯狂 swap（load 40+）。
 # 限 2 job 让编译 fits 内存，反而更快。
 ENV CARGO_BUILD_JOBS=2
@@ -22,7 +27,7 @@ COPY miaird/vendor ./vendor
 RUN mkdir -p src \
     && printf 'fn main() {}\n' > src/main.rs \
     && printf '\n' > src/lib.rs \
-    && cargo build --release \
+    && cargo build --release --features "$CARGO_FEATURES" \
     && rm -rf src \
     && rm -f target/release/miaird \
     && rm -rf target/release/.fingerprint/miaird-* \
@@ -33,7 +38,7 @@ RUN mkdir -p src \
 # 第 2 层：业务源码（每次改 Rust 代码只重建此层及之后）
 # ---------------------------------------------------------------------------
 COPY miaird/src ./src
-RUN cargo build --release
+RUN cargo build --release --features "$CARGO_FEATURES"
 
 # 前端构建产物（由 web.rs 托管）
 COPY webui/dist /build/webui
