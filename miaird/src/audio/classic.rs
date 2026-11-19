@@ -332,6 +332,11 @@ async fn run_native_classic(
                         let gap = paused_at.take().map(|t| t.elapsed()).unwrap_or_default();
                         log::info!("classic RAOP 恢复（原生，暂停 {}ms）", gap.as_millis());
                         if gap >= NATIVE_PAUSE_RESTART {
+                            // 先拆旧会话：shairport/AirCast 单会话独占，未
+                            // TEARDOWN 时新 ANNOUNCE 会被拒（shairport 回 453）。
+                            if let Err(e) = sender.close().await {
+                                log::warn!("原生 RAOP 旧会话 TEARDOWN 失败: {e}");
+                            }
                             sender = match native_connect(host, port).await {
                                 Ok(s) => s,
                                 Err(e) => {

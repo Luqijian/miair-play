@@ -1278,6 +1278,23 @@ impl RaopSender {
     }
 
     /// 结束会话：中止 timing 应答任务并发送 TEARDOWN。
+    /// 不消耗 self 的 TEARDOWN（P11 长暂停恢复前释放旧会话）：接收端在旧会话
+    /// 未拆时会对新 ANNOUNCE 返回 453（shairport 单会话独占），因此重连前必须
+    /// 先用本方法把旧会话拆掉。
+    pub async fn close(&mut self) -> io::Result<()> {
+        if let Some(task) = self.timing_task.take() {
+            task.abort();
+        }
+        if self.session.is_empty() {
+            return Ok(());
+        }
+        let url = self.control_url();
+        self.request("TEARDOWN", &url, &[], None, None).await?;
+        self.session.clear();
+        log::info!("classic RAOP 原生会话已 TEARDOWN（close）");
+        Ok(())
+    }
+
     pub async fn teardown(mut self) -> io::Result<()> {
         if let Some(task) = self.timing_task.take() {
             task.abort();
