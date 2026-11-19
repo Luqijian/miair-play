@@ -26,3 +26,8 @@ data/
 .idea/
 .vscode/
 Thumbs.db
+
+# 本轮 P11/P12 临时诊断物（验证锚点，不入库）
+.tmp_*/
+.tmp-*
+pnpm-lock.yaml
