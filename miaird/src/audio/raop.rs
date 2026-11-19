@@ -1289,9 +1289,16 @@ impl RaopSender {
             return Ok(());
         }
         let url = self.control_url();
-        self.request("TEARDOWN", &url, &[], None, None).await?;
+        let result = self.request("TEARDOWN", &url, &[], None, None).await;
+        // 主动关闭 TCP 并清空 session：shairport 以连接为单位判定"still playing"，
+        // 仅发 TEARDOWN 但保留 socket 会让后续 ANNOUNCE 一直被 453 拒绝
+        // （"another connection is already playing"）。
+        let _ = self.tcp.shutdown().await;
         self.session.clear();
-        log::info!("classic RAOP 原生会话已 TEARDOWN（close）");
+        if let Err(e) = result {
+            return Err(e);
+        }
+        log::info!("classic RAOP 原生会话已 TEARDOWN（close，socket 已关闭）");
         Ok(())
     }
 
