@@ -1,3 +1,5 @@
+#![cfg(feature = "ap2_std")]
+
 //! P12 标准 AP2 发送端 7 步编排层端到端集成测试（mock accessory，无需真机）。
 //!
 //! 验证 `OrchestratedSession::establish()` 串起的完整字节流交互：
