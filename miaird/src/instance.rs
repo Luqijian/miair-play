@@ -349,6 +349,7 @@ fn host_of(spec: &str) -> String {
     let stripped = spec
         .trim_start_matches("classic://")
         .trim_start_matches("ap2://")
+        .trim_start_matches("ap2std://")
         .trim_start_matches("auto://");
     stripped
         .rsplit_once(':')

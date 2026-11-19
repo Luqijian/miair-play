@@ -511,6 +511,27 @@ impl FfmpegDecoder {
                     }
                 }));
                 log::info!("MiPlay AP2 音频输出(纯 Rust)已启动 → {rest}");
+            } else if let Some(rest) = target.strip_prefix("ap2std://") {
+                // P12 标准 AP2 audio-only（D1=B；feature ap2_std 门控）。
+                #[cfg(feature = "ap2_std")]
+                {
+                    let std_target = rest.to_string();
+                    let name = task_name.clone();
+                    let ctl = output_ctl.clone();
+                    ap2_task = Some(tokio::spawn(async move {
+                        if let Err(e) = crate::audio::ap2_std::output::run_native_ap2_std(
+                            &std_target, &name, rx, ctl,
+                        ).await {
+                            log::warn!("标准 AP2 输出结束: {e}");
+                        }
+                    }));
+                    log::info!("MiPlay 标准 AP2 audio-only 输出已启动 → {rest}");
+                }
+                #[cfg(not(feature = "ap2_std"))]
+                {
+                    let _ = (rest, &task_name, &output_ctl, &rx);
+                    log::warn!("ap2std:// 目标需要 ap2_std feature（当前构建未启用）");
+                }
             } else {
                 let ctl = output_ctl.clone();
                 ap2_task = Some(tokio::spawn(async move {
