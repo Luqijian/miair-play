@@ -21,8 +21,12 @@ const TAG_METHOD: u8 = 0x00;
 const TAG_SALT: u8 = 0x02;
 const TAG_PUBLIC_KEY: u8 = 0x03;
 const TAG_PROOF: u8 = 0x04;
-const TAG_STATE: u8 = 0x08;
-const TAG_ERROR: u8 = 0x09;
+const TAG_STATE: u8 = 0x06;
+const TAG_ERROR: u8 = 0x07;
+/// HAP `Flags`（0x13）；transient 配对要求 `Flags=0x10`。
+const TAG_FLAGS: u8 = 0x13;
+/// `Flags.TransientPairing`
+const FLAGS_TRANSIENT: u8 = 0x10;
 
 /// transient pair-setup 方法值（HAP Method=0）。
 const METHOD_TRANSIENT: u8 = 0x00;
@@ -43,6 +47,7 @@ pub fn m1_body() -> Vec<u8> {
     tlv8::encode(&[
         tlv8::one(TAG_METHOD, vec![METHOD_TRANSIENT]),
         tlv8::one(TAG_STATE, vec![0x01]),
+        tlv8::one(TAG_FLAGS, vec![FLAGS_TRANSIENT]),
     ])
 }
 
@@ -99,7 +104,7 @@ pub fn parse_m4(body: &[u8]) -> Result<Vec<u8>, String> {
 /// 构造一条明文 HTTP POST /pair-setup（HAP 用 application/octet-stream）。
 fn http_post(body: &[u8]) -> Vec<u8> {
     let mut out = format!(
-        "POST /pair-setup HTTP/1.1\r\nHost: airplay\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+        "POST /pair-setup HTTP/1.1\r\nHost: airplay\r\nUser-Agent: AirPlay/320.20\r\nX-Apple-HKP: 4\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
         body.len()
     )
     .into_bytes();
@@ -149,6 +154,17 @@ async fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
 ///
 /// 返回 `Pairing{encryption_key, shk}`；M4 服务端证明校验失败时返回 Err。
 pub async fn pair_setup(stream: &mut TcpStream, pin: &[u8]) -> Result<Pairing, String> {
+    // 0) `POST /pair-pin-start`：HAP transient 的前置（pyatv hap_transient.py:60 实测顺序）。
+    let pin_start = b"POST /pair-pin-start HTTP/1.1\r\nHost: airplay\r\nUser-Agent: AirPlay/320.20\r\nX-Apple-HKP: 4\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+    stream
+        .write_all(pin_start)
+        .await
+        .map_err(|e| format!("发 pair-pin-start 失败: {e}"))?;
+    // 200 空体响应；失败不致命（部分接收端不实现），继续 M1。
+    if let Err(e) = read_http_response(stream).await {
+        log::debug!("pair-pin-start 未返回可用响应（继续 M1）: {e}");
+    }
+
     // M1 → M2
     stream
         .write_all(&http_post(&m1_body()))
@@ -190,6 +206,24 @@ mod tests {
         let (mut sock, _) = listener.accept().await.unwrap();
         let salt = b"0123456789abcdef0123456789abcdef";
         let b_priv = [0x42u8; 32];
+
+        // 先消费 pair-pin-start 请求（客户端在 M1 之前发），回 200 空体。
+        {
+            let mut head = Vec::new();
+            let mut one = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if sock.read_exact(&mut one).await.is_err() {
+                    return;
+                }
+                head.push(one[0]);
+                if head.len() > 8192 {
+                    return;
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
 
         // 读 M1
         let mut buf = Vec::new();

@@ -66,6 +66,12 @@ async fn read_http_post(stream: &mut TcpStream) -> Vec<u8> {
         assert!(buf.len() < 8192, "HTTP 头超过 8KiB");
     }
     let head = String::from_utf8_lossy(&buf).to_string();
+    // 客户端在 M1 之前会先发 `POST /pair-pin-start`（HAP transient 前置）：
+    // 回 200 空体后重新读一条请求。
+    if head.starts_with("POST /pair-pin-start ") {
+        send_http_response(&mut *stream, b"").await;
+        return Box::pin(read_http_post(stream)).await;
+    }
     assert!(
         head.starts_with("POST /pair-setup HTTP/1.1"),
         "期望 POST /pair-setup，实际: {head:?}"
@@ -203,7 +209,7 @@ async fn accessory_pair_setup(control: &mut TcpStream) -> Result<Vec<u8>, String
     if tlv8::get(&items, 0x00) != Some(&[0x00][..]) {
         return Err("M1 Method 不是 Transient".into());
     }
-    if tlv8::get(&items, 0x08) != Some(&[0x01][..]) {
+    if tlv8::get(&items, 0x06) != Some(&[0x01][..]) {
         return Err("M1 State 不是 1".into());
     }
 
@@ -219,7 +225,7 @@ async fn accessory_pair_setup(control: &mut TcpStream) -> Result<Vec<u8>, String
     let m2 = tlv8::encode(&[
         tlv8::one(0x02, SALT.to_vec()),
         tlv8::one(0x03, b_pub),
-        tlv8::one(0x08, vec![0x02]),
+        tlv8::one(0x06, vec![0x02]),
     ]);
     send_http_response(control, &m2).await;
 
@@ -245,7 +251,7 @@ async fn accessory_pair_setup(control: &mut TcpStream) -> Result<Vec<u8>, String
     // M4 回 server proof。
     let m4 = tlv8::encode(&[
         tlv8::one(0x04, sv.proof().to_vec()),
-        tlv8::one(0x08, vec![0x04]),
+        tlv8::one(0x06, vec![0x04]),
     ]);
     send_http_response(control, &m4).await;
 

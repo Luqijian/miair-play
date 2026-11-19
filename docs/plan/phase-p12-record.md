@@ -117,3 +117,18 @@ goal: goal-8354756f
 
 `ap2_std` feature 默认关 → 现网 `run_ap2_output`（私有兼容路径）完全不受影响；
 删除 `miaird/src/audio/ap2_std/` 并从 `audio/mod.rs` 去掉 `pub mod ap2_std;` 即可整体回退。
+
+## 部署坑（本轮新增）
+
+1. **`.gitignore` 的 `data/` 会吃掉 vendored crate 的 `tests/data/`**，导致 `cargo vendor` 校验
+   checksum 失败（`failed to calculate checksum of: .../chacha20poly1305/tests/data/*.blb`），
+   Docker 构建在 Step 9 中断。修复：改为根锚定 `/data/`（提交 c1e262b）。
+2. **`docker build --chmod=...` 需要 BuildKit**，而服务器 Docker 27.3.1 **没有 buildx 组件**
+   （`docker: 'buildx' is not a docker command`），`DOCKER_BUILDKIT=1` 直接报错。
+   解法：用 `docker compose build`（compose v2 自带内置 buildkit）。
+3. **`docker compose build` 不会把 shell 环境变量当 build arg 传**——必须写
+   compose override 的 `build.args` 或 `--build-arg`（`docker build` 路径才有）。因此首次
+   "带 ap2_std" 的镜像其实没带 feature，运行时日志暴露
+   `ap2std:// 目标需要 ap2_std feature（当前构建未启用）`。
+4. 实例端口冲突会静默失败：`MiPlay TCP 启动失败` 是 `TcpListener::bind((address, 8899))` 失败
+   （主容器 miaird 已占 .250/.251/.253:8899）。换空闲别名（.254）即可。
