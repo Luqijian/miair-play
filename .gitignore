@@ -17,7 +17,9 @@ downloads/
 .research/MiPlayForWindows/
 
 # 运行期数据与抓包
-data/
+/data/
+# …vendored crate 的 tests/data 与 Windows SDK 的 Win32/Data 目录必须入库
+# （cargo vendor 校验 checksum 时缺文件会直接构建失败）
 *.wav
 *.pcap
 *.pcapng
