@@ -362,6 +362,10 @@ pub async fn run_auto_output(
     let (host, port) = split_host_port(target);
     let (mode, _report, encrypt) = decide_protocol(&host, port).await;
     if mode == "ap2" {
+        #[cfg(feature = "ap2_std")]
+        if std::env::var("MIAIR_AP2_STD_NATIVE").as_deref() == Ok("1") {
+            return ap2_std::output::run_native_ap2_std(target, device_name, pcm_rx, ctl).await;
+        }
         run_ap2_output(target, device_name, pcm_rx, ctl).await
     } else {
         run_classic_output(target, pcm_rx, encrypt, ctl).await
