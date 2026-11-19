@@ -280,6 +280,23 @@ seal_message / open_message                       // 自动按 MAX_CHUNK=1024 �
 event channel 的方向互换（报告 02 §5.3）是相对 accessory 视角的标签互换，
 实现 sender 时按"哪个方向用哪个 key"推导，不要机械照搬标签名。
 
+## 7.6 S2/S6 实现记录（纯逻辑层，均已单测）
+
+已实现模块（`--features ap2_std` 下 `--lib` 共 87 passed）：
+- `tlv8.rs`（7 测试）：HomeKit TLV8 编解码，>255B 自动分片/重组，连续同 tag 拼接。
+- `audio_aead.rs`（7 测试）：音频 RTP AEAD——`12B RTP 头 ‖ ciphertext ‖ 16B tag ‖ 8B nonce_tail`，
+  AAD = `Timestamp‖SSRC`（RTP 头 [4..12]），nonce = `4×0 + u64_le(tail)`，key=shk。
+- `hap.rs`（4 测试）：SRP-6a G_3072 + SHA-512 控制器，`Pair-Setup`/PIN 3939；
+  用 `srp::server::SrpServer` 本地成对验证 M3→M4 握手与 shared secret 一致性。
+  **关键事实修正**：SRP shared secret S = g^(ab) mod N，长度 = 384B（3072bit 群模数），
+  不是 SHA-512 输出长度；会话密钥由 HKDF-SHA512 从 384B S 派生。
+
+依赖 vendoring：`srp 0.6.0`（+ num-bigint/num-integer/num-traits/lazy_static/autocfg）、
+`chacha20poly1305 0.10.1`（+ chacha20/poly1305），全部离线可构建，零新网络依赖。
+
+**仍未闭合（需 S0 真机门）**：HTTP 传输层（S5 sender.rs）、SETUP plist 构造、
+event channel、PTP 同步、真机验证。当前所有模块都在 feature 后、运行时未接线。
+
 ## 8. 风险与未决问题（D 级明确标注）
 
 | 编号 | 风险 / 未决 | 等级 | 依据 / 处置 |

@@ -12,3 +12,4 @@
 pub mod rtsp_crypto;
 pub mod tlv8;
 pub mod audio_aead;
+pub mod hap;
