@@ -97,6 +97,8 @@ pub struct HapSetupResult {
 }
 
 /// HAP 会话密钥派生（HAP §5.6.5）：K = HKDF-SHA512(S, "Pair-Setup-Encrypt-Salt", "Pair-Setup-Encrypt-Info")。
+///
+/// 注意：这是 **pair-setup 消息加密 key**，不是音频 shk！两者派生链不同。
 pub fn derive_session_key(shared_secret: &[u8]) -> Result<[u8; 32], String> {
     use hkdf::Hkdf;
     let hk = Hkdf::<Sha512>::new(Some(b"Pair-Setup-Encrypt-Salt"), shared_secret);
@@ -104,6 +106,28 @@ pub fn derive_session_key(shared_secret: &[u8]) -> Result<[u8; 32], String> {
     hk.expand(b"Pair-Setup-Encrypt-Info", &mut key)
         .map_err(|e| format!("HKDF session key 失败: {e:?}"))?;
     Ok(key)
+}
+
+/// 音频流 key（shk）派生 —— **与配对消息 key 不同的另一条链**。
+///
+/// 报告 02 §5.2/§6.3（A/B 级）明确：
+/// - pair-verify 路径：shk = SessionKey 前 32B（本身就是 32B）；
+/// - HAP transient 路径：`S = g^(ab) mod N`（384B），
+///   `shk = SHA-512(S)[0..32]`，**不经过 HKDF**（owntone `airplay.c`
+///   `AIRPLAY_AUDIO_KEY_LEN = 32` 注释；airplay2-sender-cpp 7 步配方第 4 步）。
+///
+/// 同一个 shk 既作音频 RTP AEAD key，又明文放在 SETUP#2 的 `streams[].shk`，
+/// 接收端直接用它解密——这是 AP2 相对 AP1（FairPlay 取 key）的最大简化。
+///
+/// # S0 校准点
+/// 本函数按 A/B 级证据实现；真机门（openairplay/airplay2-receiver）打通后
+/// 需用抓包验证 transient 路径的 shk 是否确为 `SHA-512(S)[0..32]`（而非 HKDF 输出）。
+pub fn derive_audio_shk(shared_secret: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha512};
+    let digest = Sha512::digest(shared_secret);
+    let mut shk = [0u8; 32];
+    shk.copy_from_slice(&digest[..32]);
+    shk
 }
 
 #[cfg(test)]
@@ -177,6 +201,16 @@ mod tests {
             .process_reply(&b_priv, &v.to_bytes_be(), &controller.a_pub())
             .unwrap();
         assert!(server_verifier.verify_client(&m3).is_err());
+    }
+
+    #[test]
+    fn audio_shk_is_sha512_prefix_not_hkdf() {
+        // 报告 02 §5.2 A/B：shk = SHA-512(S)[0..32]，与 HKDF session key 不同。
+        let s = vec![0xABu8; 384];
+        let shk = derive_audio_shk(&s);
+        let expected = <sha2::Sha512 as sha2::Digest>::digest(&s);
+        assert_eq!(&shk[..], &expected[..32]);
+        assert_ne!(shk, derive_session_key(&s).unwrap());
     }
 
     #[test]
