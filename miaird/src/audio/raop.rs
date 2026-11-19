@@ -524,7 +524,7 @@ fn dmap_item(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
 /// 4 字节长度 `00 00 00 01` 再加 1 字节值 `0x02`；字面的 `00 00 00 02`
 /// 只出现在后面 `astm` 的整型条目上。此处选择与真机验证过的 libraop
 /// 完全一致（错误长度会让接收端把后续标签错位）。
-fn encode_dmap_metadata(title: &str, artist: &str, album: &str, duration_ms: u64) -> Vec<u8> {
+pub(crate) fn encode_dmap_metadata(title: &str, artist: &str, album: &str, duration_ms: u64) -> Vec<u8> {
     let mut children = Vec::new();
     // item kind：2 = 曲目。
     children.extend_from_slice(&dmap_item(b"mikd", &[0x02]));

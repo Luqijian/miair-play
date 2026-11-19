@@ -231,6 +231,58 @@ impl OrchestratedSession {
         require_200(&resp, "SET_PARAMETER volume")
     }
 
+    /// 元数据：`SET_PARAMETER` + `application/x-dmap-tagged`（DMAP `mlit`）。
+    ///
+    /// AP2 与 AP1 共用这条元数据通道（shairport-sync 5.6.3 已实测接受）。
+    pub async fn set_metadata(
+        &mut self,
+        title: &str,
+        artist: &str,
+        album: &str,
+        duration_ms: u64,
+    ) -> Result<(), String> {
+        let body = super::super::raop::encode_dmap_metadata(title, artist, album, duration_ms);
+        let cseq = self.control.next_cseq();
+        let req = RtspRequest::new("SET_PARAMETER", &format!("rtsp://{}", self.session_id), cseq)
+            .header("Content-Type", "application/x-dmap-tagged")
+            .header("RTP-Info", &format!("rtptime={}", self.audio.inner.timestamp))
+            .body(body, "application/x-dmap-tagged");
+        let resp = self.control.send_request(&req).await?;
+        require_200(&resp, "SET_PARAMETER metadata")
+    }
+
+    /// 封面：`SET_PARAMETER` + `image/jpeg`（接收端用它显示专辑图）。
+    pub async fn set_artwork(&mut self, jpeg: &[u8]) -> Result<(), String> {
+        if jpeg.is_empty() {
+            return Ok(());
+        }
+        let cseq = self.control.next_cseq();
+        let req = RtspRequest::new("SET_PARAMETER", &format!("rtsp://{}", self.session_id), cseq)
+            .header("Content-Type", "image/jpeg")
+            .header("RTP-Info", &format!("rtptime={}", self.audio.inner.timestamp))
+            .body(jpeg.to_vec(), "image/jpeg");
+        let resp = self.control.send_request(&req).await?;
+        require_200(&resp, "SET_PARAMETER artwork")
+    }
+
+    /// 播放进度：`SET_PARAMETER` + `text/parameters`（`progress: start/cur/end`，单位 ms）。
+    pub async fn set_progress(
+        &mut self,
+        start_ms: u64,
+        cur_ms: u64,
+        end_ms: u64,
+    ) -> Result<(), String> {
+        let cseq = self.control.next_cseq();
+        let req = RtspRequest::new("SET_PARAMETER", &format!("rtsp://{}", self.session_id), cseq)
+            .header("Content-Type", "text/parameters")
+            .body(
+                format!("progress: {start_ms}/{cur_ms}/{end_ms}\r\n").into_bytes(),
+                "text/parameters",
+            );
+        let resp = self.control.send_request(&req).await?;
+        require_200(&resp, "SET_PARAMETER progress")
+    }
+
     /// 结束：TEARDOWN {}（销毁流）。
     pub async fn teardown(mut self) -> Result<(), String> {
         let cseq = self.control.next_cseq();

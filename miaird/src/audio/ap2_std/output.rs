@@ -64,6 +64,13 @@ pub async fn run_native_ap2_std(
     let mut pause_tick = tokio::time::interval(Duration::from_millis(100));
     pause_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+    // 元数据/封面/进度：与 classic 原生分支同构（AP2 与 AP1 共用 SET_PARAMETER 通道）。
+    let mut last_meta: Option<(String, String, String, u64)> = None;
+    let mut last_art: u64 = 0;
+    let mut last_progress: Option<Instant> = None;
+    let mut meta_tick = tokio::time::interval(Duration::from_millis(500));
+    meta_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
             biased;
@@ -106,6 +113,46 @@ pub async fn run_native_ap2_std(
                     let frame = crate::audio::raop::alac_uncompressed_frame(&silence);
                     if let Err(e) = session.push_alac(&frame).await {
                         log::warn!("标准 AP2 暂停保活发送失败: {e}");
+                    }
+                }
+            }
+            _ = meta_tick.tick() => {
+                let Some(info) = crate::web::media_info() else { continue };
+                if !info.is_meaningful() {
+                    continue;
+                }
+                let dur_ms = info.duration_secs * 1000;
+                let key = (info.title.clone(), info.artist.clone(), info.album.clone(), dur_ms);
+                if last_meta.as_ref() != Some(&key) {
+                    if let Err(e) = session
+                        .set_metadata(&info.title, &info.artist, &info.album, dur_ms)
+                        .await
+                    {
+                        log::warn!("标准 AP2 元数据下发失败: {e}");
+                    } else {
+                        log::info!(
+                            "标准 AP2 元数据已下发: {} / {} / {}",
+                            info.title, info.artist, info.album
+                        );
+                        last_meta = Some(key);
+                    }
+                }
+                if let Some(art) = crate::artwork::snapshot() {
+                    if art.version != last_art && !art.bytes.is_empty() {
+                        if let Err(e) = session.set_artwork(&art.bytes).await {
+                            log::warn!("标准 AP2 封面上传失败: {e}");
+                        } else {
+                            log::info!("标准 AP2 封面已上传 ({}B)", art.bytes.len());
+                            last_art = art.version;
+                        }
+                    }
+                }
+                if last_progress.map(|t| t.elapsed() >= Duration::from_secs(1)).unwrap_or(true) {
+                    last_progress = Some(Instant::now());
+                    let pos_ms = info.position_secs as u128 * 1000
+                        + info.updated.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+                    if let Err(e) = session.set_progress(0, pos_ms as u64, dur_ms).await {
+                        log::warn!("标准 AP2 进度下发失败: {e}");
                     }
                 }
             }
