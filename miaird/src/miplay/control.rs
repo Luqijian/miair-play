@@ -210,7 +210,7 @@ impl LegacyReceiverSession {
                 // 时只回 ACK 不落暂停。
                 if self.media_started {
                     self.output_ctl.pause();
-                    log::info!("MiPlay Pause → 输出暂停");
+                    log::info!("MiPlay Pause → 输出暂停（{:?}）", self.peer_endpoint);
                 } else {
                     log::info!("MiPlay Pause（媒体未开始，忽略）");
                 }
@@ -219,7 +219,7 @@ impl LegacyReceiverSession {
             Command::Resume => {
                 if self.media_started {
                     self.output_ctl.resume();
-                    log::info!("MiPlay Resume → 输出恢复");
+                    log::info!("MiPlay Resume → 输出恢复（{:?}）", self.peer_endpoint);
                 } else {
                     log::info!("MiPlay Resume（媒体未开始，忽略）");
                 }
