@@ -132,3 +132,17 @@ goal: goal-8354756f
    `ap2std:// 目标需要 ap2_std feature（当前构建未启用）`。
 4. 实例端口冲突会静默失败：`MiPlay TCP 启动失败` 是 `TcpListener::bind((address, 8899))` 失败
    （主容器 miaird 已占 .250/.251/.253:8899）。换空闲别名（.254）即可。
+
+### S0/真机门禁第一次失败：470 Connection Authorization Required
+
+真机（Mi 10 Pro → P12Test ap2std://192.168.50.2:7000 = shairport-sync 5.6.3）：
+`[step2] pair-setup 失败: pair-setup 非 200: "RTSP/1.0 470 Connection Authorization Required"`。
+
+根因（对照 pyatv 客户端 `protocols/airplay/auth/hap_transient.py` 与 `auth/hap_tlv8.py`）：
+1. **TLV8 tag 常量写错**：HAP 标准 `State=0x06`、`Error=0x07`，本项目错用 `0x08`/`0x09`
+   （`docs/02-airplay-protocol.md` 表格里也照抄了错误值，需一并更正）。
+2. **M1 缺 `Flags=0x13 = 0x10`（TransientPairing）**——接收端据此判定允许 transient。
+3. **缺 `POST /pair-pin-start` 前置**（pyatv 在 M1 前必发）。
+4. **请求头缺 `User-Agent: AirPlay/320.20` 与 `X-Apple-HKP: 4`**。
+
+修复后 `ap2_std` 108 passed、E2E 2 passed（E2E mock 同步改为 tag 0x06 并消费 pin-start）。

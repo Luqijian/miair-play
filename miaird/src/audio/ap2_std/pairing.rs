@@ -131,7 +131,12 @@ async fn read_http_response(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
         }
     }
     let head = String::from_utf8_lossy(&buf);
-    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+    // shairport-sync 5.6.3 对 `/pair-setup` 回的是 **RTSP/1.0** 状态行（同一 TCP 服务
+    // 既讲 RTSP 又讲 HTTP），Apple 设备回 HTTP/1.1。两者都接受。
+    let is_200 = head.starts_with("HTTP/1.1 200")
+        || head.starts_with("HTTP/1.0 200")
+        || head.starts_with("RTSP/1.0 200");
+    if !is_200 {
         let status = head.lines().next().unwrap_or("");
         return Err(format!("pair-setup 非 200: {status:?}"));
     }
