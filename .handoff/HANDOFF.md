@@ -5,7 +5,7 @@
 | 交接时间 | 2026-11-20 00:35（Asia/Shanghai） |
 | 来源工具 | DeepSeek Harness（dsh web，deepseek-flash；历史链：Qoder 11-15 → WorkBuddy 11-16 → ZCode 11-17/18 → DSH 11-18～11-20） |
 | 项目路径 | `E:\Project\miair_play`（**已是 git 仓库**，origin `git@github.com:Luqijian/miair_play.git`） |
-| git 分支 | `main` @ `cb818a2`（工作区干净；仅 ` m vendor/castfabric`（gitlink 子模块，正常）与未跟踪 `webui/src/data/`、`.handoff/`） |
+| git 分支 | `main` @ `4cbbe8e`（工作区仅剩 ` m vendor/castfabric`（gitlink 子模块，正常）；`.handoff/` 已随仓库入库） |
 | 交接轮次 | 第 8 轮（增量：继承第 1–7 轮仍然有效的协议硬事实与用户偏好；本轮主题 = P8–P11 完成、P12 标准 AP2 真机门禁收尾） |
 | 设备指纹 | `958efb4bdf2e` · windows_nt-x86_64（算法见文末） |
 | 服务器 | `192.168.50.2` iStoreOS，SSH 别名 `Home-PVE-iStoreOS`（root 免密），项目目录 `/root/docker/miair_play` |
@@ -15,7 +15,7 @@
 ## 0. 给接手模型的指令
 
 1. **设备判定**：按文末算法重算本机指纹，与「设备指纹」比对。一致 → 本机接续（服务器/手机/容器都在现场）；不一致 → 按 7.1 清单逐条检测，缺环境先向用户报告（停止 / 安装后继续 / 提供路径），**不要自行安装**。
-2. **核对现状**：`cd /e/Project/miair_play && git status --short && git log --oneline -3`，HEAD 应为 `cb818a2`。与本文不一致先向用户说明再动手。
+2. **核对现状**：`cd /e/Project/miair_play && git status --short && git log --oneline -3`，HEAD 应为 `4cbbe8e`（或其后提交）。与本文不一致先向用户说明再动手。
 3. **先读附件**：`.handoff/attachments/p12-real-device-gate-evidence.md`（P12 失败→修复链、部署命令、S0 接收端事实、服务器运行态），这是本轮唯一新增附件。
 4. **长耗时任务一律后台**（编译、`docker compose build`、真机投送、抓包）用后台任务 + 轮询，不要前台空等；用户明确没时间陪等。
 5. **不要凭空改协议**：协议细节以 `docs/02-airplay-protocol.md`、`docs/04-miplay-protocol.md`、`docs/01/03` 为准；本地有第三方参考副本（`downloads/libraop`、`.research/mpfw`、`downloads/AirPlayServer`）。
