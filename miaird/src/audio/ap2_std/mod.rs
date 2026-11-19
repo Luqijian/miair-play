@@ -7,10 +7,14 @@
 //! 当前进度（P12 分阶段）：
 //! - [x] S1 依赖 vendoring（chacha20poly1305 0.10.1）
 //! - [x] S3 加密 RTSP 帧层（`rtsp_crypto`）—— 本模块首个可独立验证单元
-//! - [ ] S2 hap.rs / S4 plist.rs / S5 sender.rs / S6 alac+aead / S7 OutputCtrl
+//! - [x] S2 HAP SRP-6a（`hap.rs`）+ TLV8（`tlv8.rs`）
+//! - [x] S6 音频 RTP AEAD（`audio_aead.rs`）
+//! - [x] S4 bplist00 编解码（`plist.rs`，逐字节对齐 Python plistlib golden vector）
+//! - [ ] S5 sender.rs（HTTP/RTSP 传输 + 状态机）/ S7 OutputCtrl 对接 / S0 真机门
 
 pub mod rtsp_crypto;
 pub mod tlv8;
 pub mod audio_aead;
 pub mod hap;
 pub mod plist;
+pub mod sender;
