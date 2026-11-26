@@ -192,18 +192,18 @@ pub async fn pair_setup(stream: &mut TcpStream, pin: &[u8]) -> Result<Pairing, S
     result.verify_m4(&server_proof)?;
 
     Ok(Pairing {
-        encryption_key: result.shared_secret.clone(),
-        shk: hap::derive_audio_shk(&result.shared_secret),
+        // ⚠️ 控制通道 HKDF 的 IKM 是 HAP `SessionKey` K = SHA-512(S)（64B），
+        // 不是 premaster S（384B）—— pyatv auth/hap_srp.py:61-64 `shared_key`
+        // 返回的就是 `session.key`。这里曾误传 S，导致控制通道密钥全错。
+        encryption_key: result.session_key.to_vec(),
+        shk: hap::derive_audio_shk(&result.session_key),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use srp::client::SrpClient;
-    use srp::groups::G_3072;
-    use srp::server::SrpServer;
-    use sha2::Sha512;
+    use num_bigint::BigUint;
     use tokio::net::TcpListener;
 
     /// 构造一个 HAP transient 接收端 mock：完整回 M2/M4，用真实 SRP 数学。
@@ -248,13 +248,13 @@ mod tests {
         assert_eq!(tlv8::get(&m1, TAG_METHOD), Some(&[METHOD_TRANSIENT][..]));
         assert_eq!(tlv8::get(&m1, TAG_STATE), Some(&[0x01][..]));
 
-        // 算 v 与 B
-        let client = SrpClient::<Sha512>::new(&G_3072);
-        let identity = SrpClient::<Sha512>::compute_identity_hash(hap::HAP_USERNAME, pin);
-        let x = SrpClient::<Sha512>::compute_x(&identity, salt);
-        let v = client.compute_v(&x);
-        let server = SrpServer::<Sha512>::new(&G_3072);
-        let b_pub = server.compute_public_ephemeral(&b_priv, &v.to_bytes_be());
+        // 算 v 与 B（标准 srp6a：B = (k·v + g^b) mod N，与 A 无关）
+        let srp = crate::audio::ap2_std::srp6a::Srp6a::hap();
+        let b = BigUint::from_bytes_be(&b_priv);
+        let identity = srp.identity_hash(hap::HAP_USERNAME, pin);
+        let x = srp.x(salt, &identity);
+        let v = srp.v(&x);
+        let b_pub = srp.b_pub(&b, &v).to_bytes_be();
 
         // 回 M2
         let m2 = tlv8::encode(&[
@@ -282,9 +282,22 @@ mod tests {
         let a_pub = tlv8::get(&m3, TAG_PUBLIC_KEY).unwrap().to_vec();
         let proof_m3 = tlv8::get(&m3, TAG_PROOF).unwrap().to_vec();
 
-        let sv = server.process_reply(&b_priv, &v.to_bytes_be(), &a_pub).unwrap();
-        sv.verify_client(&proof_m3).unwrap();
-        let m2_proof = sv.proof().to_vec();
+        // 用标准 srp6a 服务端公式验证 M3 并生成 M4（server proof M2）
+        let a_pub_big = BigUint::from_bytes_be(&a_pub);
+        let u = srp.u(&a_pub_big, &BigUint::from_bytes_be(&b_pub));
+        let premaster = srp.server_premaster(&a_pub_big, &v, &b, &u);
+        let session_key = srp.session_key(&premaster);
+        let m1 = srp.m1(
+            hap::HAP_USERNAME,
+            salt,
+            &a_pub_big,
+            &BigUint::from_bytes_be(&b_pub),
+            &session_key,
+        );
+        srp.verify_m1(&m1, &proof_m3).unwrap();
+        let m2_proof = srp
+            .m2(&a_pub_big, &m1, &session_key)
+            .to_vec();
 
         // 回 M4
         let m4 = tlv8::encode(&[
@@ -304,7 +317,11 @@ mod tests {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let pairing = pair_setup(&mut stream, b"3939").await.unwrap();
 
-        assert_eq!(pairing.encryption_key.len(), 384, "transient EncryptionKey = S (384B)");
+        assert_eq!(
+            pairing.encryption_key.len(),
+            64,
+            "transient EncryptionKey = HAP SessionKey K = SHA-512(S) (64B)"
+        );
         assert_eq!(pairing.shk, hap::derive_audio_shk(&pairing.encryption_key));
         server.await.unwrap();
     }

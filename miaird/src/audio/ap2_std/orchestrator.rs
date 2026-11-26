@@ -2,7 +2,8 @@
 //!
 //! 7 步（设计稿 §3.1 / airplay2-sender-cpp A 级 / 报告 02 §6.1 B）：
 //!   1. TCP 连 host:7000（发现由调用方/mDNS 完成，本层从 host:port 起）
-//!   2. HAP transient pair-setup M1→M4（pairing.rs）→ EncryptionKey=S、shk=SHA512(S)[:32]
+//!   2. HAP transient pair-setup M1→M4（pairing.rs）→ EncryptionKey=K=SHA-512(S)（64B）、
+//!      控制通道 HKDF(salt="Control-Salt", IKM=K)、shk=HKDF(salt="Events-Salt", IKM=K)[:32]
 //!   3. 之后所有 RTSP 走加密帧（transport.rs EncryptedSession）
 //!   4. GET /info `{qualifier:["txtAirPlay"]}`（sender.rs get_info_body）
 //!   5. SETUP#1 会话体（设备信息+timing）→ 读 eventPort/timingPort

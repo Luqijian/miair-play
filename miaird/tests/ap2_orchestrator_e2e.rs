@@ -21,10 +21,8 @@ use miaird::audio::ap2_std::plist::{dict_get, from_bplist, to_bplist, PlistValue
 use miaird::audio::ap2_std::rtsp_crypto::{derive_key, KeyPair, TAG_LEN};
 use miaird::audio::ap2_std::sender::Phase;
 use miaird::audio::ap2_std::tlv8;
-use sha2::Sha512;
-use srp::client::SrpClient;
-use srp::groups::G_3072;
-use srp::server::SrpServer;
+use miaird::audio::ap2_std::srp6a::Srp6a;
+use num_bigint::BigUint;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -215,18 +213,19 @@ async fn accessory_pair_setup(control: &mut TcpStream) -> Result<Vec<u8>, String
         return Err("M1 State 不是 1".into());
     }
 
-    // 计算 verifier v 与服务端 B。
-    let client = SrpClient::<Sha512>::new(&G_3072);
-    let identity_hash = SrpClient::<Sha512>::compute_identity_hash(HAP_USERNAME, PIN);
-    let x = SrpClient::<Sha512>::compute_x(&identity_hash, SALT);
-    let v = client.compute_v(&x);
-    let server = SrpServer::<Sha512>::new(&G_3072);
-    let b_pub = server.compute_public_ephemeral(B_PRIV, &v.to_bytes_be());
+    // 计算 verifier v 与服务端 B（srptools 兼容的 SRP-6a 3072/SHA-512）。
+    let srp = Srp6a::hap();
+    let b = BigUint::from_bytes_be(B_PRIV);
+    let identity_hash = srp.identity_hash(HAP_USERNAME, PIN);
+    let x = srp.x(SALT, &identity_hash);
+    let v = srp.v(&x);
+    let b_pub = srp.b_pub(&b, &v);
+    let b_pub_bytes = b_pub.to_bytes_be();
 
     // 回 M2。
     let m2 = tlv8::encode(&[
         tlv8::one(0x02, SALT.to_vec()),
-        tlv8::one(0x03, b_pub),
+        tlv8::one(0x03, b_pub_bytes),
         tlv8::one(0x06, vec![0x02]),
     ]);
     send_http_response(control, &m2).await;
@@ -241,22 +240,26 @@ async fn accessory_pair_setup(control: &mut TcpStream) -> Result<Vec<u8>, String
         .ok_or("M3 缺 client proof")?
         .to_vec();
 
-    let sv = server
-        .process_reply(B_PRIV, &v.to_bytes_be(), &a_pub)
-        .map_err(|e| format!("SRP process_reply 失败: {e:?}"))?;
-    sv.verify_client(&proof)
-        .map_err(|e| format!("SRP client proof 校验失败: {e:?}"))?;
-    let ek = sv.key().to_vec();
-    if ek.len() != 384 {
-        return Err(format!("shared secret 长度 {} != 384", ek.len()));
-    }
-    // M4 回 server proof。
+    let a_pub_big = BigUint::from_bytes_be(&a_pub);
+    let u = srp.u(&a_pub_big, &b_pub);
+    let premaster = srp.server_premaster(&a_pub_big, &v, &b, &u);
+    let key = srp.session_key(&premaster);
+    let m1 = srp.m1(HAP_USERNAME, SALT, &a_pub_big, &b_pub, &key);
+    srp.verify_m1(&m1, &proof)
+        .map_err(|e| format!("SRP client proof 校验失败: {e}"))?;
+
+    // M4 回 server proof（M2 = H(A|M1|K)）。
     let m4 = tlv8::encode(&[
-        tlv8::one(0x04, sv.proof().to_vec()),
+        tlv8::one(0x04, srp.m2(&a_pub_big, &m1, &key).to_vec()),
         tlv8::one(0x06, vec![0x04]),
     ]);
     send_http_response(control, &m4).await;
 
+    // transient 的 EncryptionKey = K = H(S)，64B。
+    let ek = key.to_vec();
+    if ek.len() != 64 {
+        return Err(format!("EncryptionKey 长度 {} != 64", ek.len()));
+    }
     Ok(ek)
 }
 
