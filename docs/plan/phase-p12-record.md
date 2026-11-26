@@ -146,3 +146,51 @@ goal: goal-8354756f
 4. **请求头缺 `User-Agent: AirPlay/320.20` 与 `X-Apple-HKP: 4`**。
 
 修复后 `ap2_std` 108 passed、E2E 2 passed（E2E mock 同步改为 tag 0x06 并消费 pin-start）。
+
+## 真机门禁终局（2026-11-26，全部通过）
+
+第二轮真机失败：`pair-setup M4 返回错误 code=0x02`（HAP Authentication failed）。
+对照 srptools/pyatv 源码定位 SRP 三处不符（mock 双端自洽掩盖了问题）：
+
+1. **M1 proof**：vendored srp crate 用 `H(A|B|K)`（注释自承不合规范）；
+   标准应为 `H( H(N)^H(g) | H(U) | salt | A | B | K )`。
+2. **u**：`H(A||B)` 无 padding；标准为 `H(PAD384(A)||PAD384(B))`。
+3. **K**：直接用 premaster S；标准为 `K = SHA-512(S)`（64B 摘要）。
+
+⭐ 第四处（Python 数值验证才发现的）：**M1 的 `H(U)` 是 `H(username)` 即 `SHA-512(b"Pair-Setup")`，
+不是标准 SRP 的 `H(user ":" password)`** —— srptools/pyatv（即真机接收端）如此实现。
+新增 `srp6a.rs` 全自实现（golden vector 由 `docs/plan/_gen_srp_golden.py` 锁定），
+`Pairing.encryption_key` 改为 K(64B)，控制通道 HKDF salt=`Control-Salt`、IKM=K；
+`shk` = HKDF(`Events-Salt`, K)[0..32]。提交 acba7e6。
+
+### 无声根因：缺 PTP 时钟与缺 `sr`
+
+SRP 修复后链路全通（pair-setup→GET info→SETUP→RECORD→ALAC/元数据/封面）但 sp-ap2b 不出声：
+- SETUP body 缺 `sr:44100` → shairport 警告 "No sample rate (sr) property found in setup" 且 player 不跑。已补。
+- **nqptp SMI `/dev/shm/nqptp-P12S0Recv` 全零 → 网络无 PTP 时钟 → AP2 拒绝播放**。
+  AP2 发送端须当 PTP master（Announce+两步 Sync/Follow_Up）。服务器无法装 python/ptp4l，
+  于是实现 `ptp.rs`：`PtpMaster` 后台线程，bind 319/320 失败（nqptp 占用）时回退
+  Linux raw socket（IP_HDRINCL，同机场景必须）。nqptp 主循环只处理
+  `sender_port == receiver_port` 的单播包且按源 IP 匹配时钟表 → 时钟 IP 必须 =
+  RTSP 连接源 IP（192.168.50.2）。SETUP 后启动，TEARDOWN 后停止。
+
+### 门禁结果（真机 Mi 10 Pro → P12Test → shairport-sync 5.6.3）
+
+- pair-setup（SRP transient）→ GET /info（initialVolume -24 生效）→ SETUP×2 → RECORD → 200
+- `Connection 2: synced by first packet`；audio block 5s 窗口 658→678（44.1kHz 满速持续）
+- nqptp SMI：version=0x0b、master_clock_id=9a6944415032fe01、local_time/offset 持续更新
+- 暂停：MiPlay Pause → FLUSH → 恢复：`MiPlay Resume → 标准 AP2 恢复` → audio block 立即恢复
+- 音量：SET_PARAMETER volume 被接收端解析应用（`Airplay Volume for connection 2 is -24.0`）
+- 进度：`MH Progress String set to: "0/184589/252000"`；元数据/封面（26696B）成功
+- 已知非致命：`mArt base64 解码失败: Invalid symbol 10, offset 76`（封面另有 AP2 通道，成功）
+
+### 手机投送操作备忘（1080x2340）
+
+`cmd statusbar expand-settings` → 投送图标 tap(456,680) → **设备列表行位置每次不同，
+必须先 screencap 定位再 tap**（P12Test 滚动后 y≈1665 有效）。切换目标前先点「本机」可强制重建会话。
+
+### P13 前置事实（nqptp/shairport 源码结论）
+
+- shairport 控制 nqptp 用 `T <ip>`（多时钟空格分隔，"take the first ip and make it the master"）、
+  `B`=play/`E`=stop；SMI 每客户端一份（`/dev/shm/nqptp-<name>`）。
+- nqptp 每客户端独立时钟表：同一发送端可被多个 SMI 监视 → 多设备同步的时钟基座已具备。
