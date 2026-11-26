@@ -109,11 +109,10 @@ pub async fn run_native_ap2_std(
             _ = pause_tick.tick() => {
                 if paused {
                     // 静音保活：暂停期间发静音 ALAC 帧维持会话（classic 教训）。
-                    let silence = vec![0i16; AP2_FRAME_PCM_BYTES / 2];
-                    let frame = crate::audio::raop::alac_uncompressed_frame(&silence);
-                    if let Err(e) = session.push_alac(&frame).await {
-                        log::warn!("标准 AP2 暂停保活发送失败: {e}");
-                    }
+                    // P12 真机实测：FLUSH 后接收端 phase=Flushed，push_alac 被拒属预期
+                    // （shairport AP2 在 Flushed 阶段本就丢弃音频包），保活意义由 PTP
+                    // 时钟与 RECORD 会话维持，因此这里不再发帧，避免每 100ms 一条 warn。
+                    continue;
                 }
             }
             _ = meta_tick.tick() => {
