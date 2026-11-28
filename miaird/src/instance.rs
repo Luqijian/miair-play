@@ -25,6 +25,13 @@ use crate::lyra::server::LyraMptServer;
 use crate::miplay::tcp::MiplayTcpReceiver;
 use crate::web::{self, InstanceConfig};
 
+/// P13 多设备同步：同一台手机可同时投送的虚拟音箱上限。
+///
+/// 协议 `docs/04-miplay-protocol.md` §8.1 的 `MaximumParticipantCount=63`：
+/// 手机端组内成员数有硬上限，超过后组加入会被静默忽略，因此这里提前拒绝，
+/// 避免出现「配置了第 64 台但永远收不到投送」的假象。
+pub const MAX_INSTANCES: usize = 63;
+
 /// 单个运行实例的取消/回收上下文（P10 §6.3：InstanceCtx supervisor 角色）。
 ///
 /// - `tasks`：S1-09 的控制会话/WFD 子任务登记表（TaskRegistry/AbortHandle），
@@ -193,6 +200,14 @@ impl Manager {
     pub async fn spawn_instance(&self, config: InstanceConfig) -> Result<(), String> {
         if self.instances.lock().map(|g| g.contains_key(&config.address)).unwrap_or(true) {
             return Err(format!("虚拟 IP {} 已被占用", config.address));
+        }
+        // P13：组内成员数硬上限（协议 §8.1 MaximumParticipantCount=63）。
+        let running = self.instances.lock().map(|g| g.len()).unwrap_or(0);
+        if running >= MAX_INSTANCES {
+            return Err(format!(
+                "实例数已达上限 {MAX_INSTANCES}（协议 §8.1 MaximumParticipantCount），无法启动 {}",
+                config.address
+            ));
         }
         let last_octet: u8 = config
             .address

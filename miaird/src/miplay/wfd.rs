@@ -72,6 +72,9 @@ pub async fn run_wfd(cfg: WfdConfig, media_signal: mpsc::UnboundedSender<()>) ->
     let (rtsp_done_tx, mut rtsp_done_rx) = oneshot::channel::<()>();
     let source_address = cfg.source_host.clone();
     let auth_key = cfg.auth_key.clone();
+    // P13 多设备同步：组键=手机 IP，成员=虚拟音箱名；校时服务绑定虚拟音箱 IP。
+    let group_local_bind = cfg.local_bind;
+    let group_member = cfg.speaker_name.clone();
     // S1-07：全部子任务收敛进一个 JoinSet——任何退出路径（握手失败、RTSP
     // 结束、媒体结束）统一 abort_all，不留泄漏的 drain/控制任务。
     let mut tasks = tokio::task::JoinSet::new();
@@ -80,7 +83,8 @@ pub async fn run_wfd(cfg: WfdConfig, media_signal: mpsc::UnboundedSender<()>) ->
             source_address,
             auth_key,
             Some((image_port, media_port)),
-        );
+        )
+        .with_group(group_local_bind, group_member);
         let mut parser = RtspBuffer::new();
         let (mut rd, mut wr) = tokio::io::split(rtsp_stream);
         let mut buf = vec![0u8; 16 * 1024];
@@ -176,8 +180,12 @@ pub async fn run_wfd(cfg: WfdConfig, media_signal: mpsc::UnboundedSender<()>) ->
             }
         });
 
+        let group_for_media = crate::miplay::group::GroupMember::new(
+            cfg.source_host.clone(),
+            cfg.speaker_name.clone(),
+        );
         let decoder_start =
-            FfmpegDecoder::start(&cfg.ffmpeg, cfg.ts_probe, cfg.ap2_target.as_deref(), &cfg.speaker_name, cfg.output_ctl.clone()).await;
+            FfmpegDecoder::start(&cfg.ffmpeg, cfg.ts_probe, cfg.ap2_target.as_deref(), &cfg.speaker_name, cfg.output_ctl.clone(), Some(group_for_media)).await;
         let mut decoder = match decoder_start {
             Ok(d) => d,
             Err(e) => {

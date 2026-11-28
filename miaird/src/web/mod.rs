@@ -409,6 +409,15 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
 /// 真实健康检查：进程存活（handler 能执行即存活）+ Web 端口已绑定（进入
 /// handler 即意味着 listener 已 accept）+ 最近 PCM 活动时间（media_since 有
 /// 记录才给，没有返回 null——不再伪造恒真状态）。
+/// P13：组时间线快照（客观同步验收数据源）。
+///
+/// 返回每个投送组（组键=手机 IP）的 TIME_OFFSET 提交、成员播放截止时刻、
+/// 首输出同步误差与组代次。`skew_max_abs_us` / `skew_spread_us` 是
+/// 「2–3 台设备同时播放」验收要记录的客观指标。
+async fn group_state() -> Json<Value> {
+    Json(crate::miplay::group::snapshot())
+}
+
 async fn health(State(app): State<Arc<AppState>>) -> Json<Value> {
     let count = app
         .configs
@@ -661,6 +670,8 @@ pub async fn serve(app: Arc<AppState>, port: u16) -> Result<(), String> {
     let router = Router::new()
         .route("/api/dashboard", get(dashboard))
         .route("/api/health", get(health))
+        // P13 多设备同步：组时间线观测（TIME_OFFSET 提交、成员截止时刻、同步误差）
+        .route("/api/group", get(group_state))
         .route("/api/events", get(events_stream))
         .route("/api/artwork", get(artwork_image).post(set_artwork))
         .route("/api/settings", get(get_settings).put(put_settings))

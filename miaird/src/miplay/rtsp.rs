@@ -8,8 +8,11 @@
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use sha2::Sha256;
+use std::net::Ipv4Addr;
 
+use super::group::{self, CommitKind, GroupMember};
 use super::protocol::ProtocolError;
+use super::timer_server::TimerServer;
 
 const MAX_RTSP_MESSAGE: usize = 256 * 1024;
 
@@ -208,6 +211,12 @@ pub struct ReceiverRtspSession {
     session_id: Option<String>,
     pub time_offset_us: Option<i64>,
     pub timer_endpoint: Option<(String, u16)>,
+    /// P13：组时间线成员（`Some` 时才参与组 TIME_OFFSET 调度与组代次广播）。
+    group: Option<GroupMember>,
+    /// 虚拟音箱本地 IP：40B 校时服务的绑定地址（协议 §6.4）。
+    local_bind: Option<Ipv4Addr>,
+    /// 40B UDP 校时服务任务；发现 `wfd_timer_server_port` 后启动，会话结束即 abort。
+    timer_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ReceiverRtspSession {
@@ -223,7 +232,83 @@ impl ReceiverRtspSession {
             session_id: None,
             time_offset_us: None,
             timer_endpoint: None,
+            group: None,
+            local_bind: None,
+            timer_task: None,
         }
+    }
+
+    /// P13：把本会话挂到组时间线。
+    ///
+    /// 组键 = 手机 IP（`source_address`）：同一台手机投给多个虚拟音箱即同组，
+    /// 因此组内所有成员共享同一份 TIME_OFFSET 与同一个播放截止时刻。
+    /// `local_bind` 是 40B 校时服务（协议 §6.4）的绑定地址，必须是虚拟音箱自己的 IP。
+    pub fn with_group(mut self, local_bind: Ipv4Addr, member: impl Into<String>) -> Self {
+        let key = self.source_address.clone();
+        let member = GroupMember::new(key, member);
+        // 先登记成员，TIME_OFFSET 到达时才能在快照里看到它。
+        group::join(&member.key, &member.member);
+        self.group = Some(member);
+        self.local_bind = Some(local_bind);
+        self
+    }
+
+    /// 启动 40B UDP 校时服务（协议 §6.4）：手机把虚拟音箱当时间服务器来对时。
+    ///
+    /// 只应答、不主动探测；应答里 `+16` 写本方发送时刻、`+24` 写本方接收时刻，
+    /// 其余字节原样回显（不足 40B 零填充、超长截断）。
+    fn start_timer_server(&mut self, port: u16) {
+        if self.timer_task.is_some() {
+            return;
+        }
+        let (Some(local_bind), Some(member)) = (self.local_bind, self.group.clone()) else {
+            return;
+        };
+        let task = tokio::spawn(async move {
+            match TimerServer::start(local_bind, port, member.key.clone(), member.member.clone()).await {
+                Ok(server) => {
+                    log::info!(
+                        "P13 40B 校时服务已启动: {}:{}（组 {} / 成员 {}）",
+                        local_bind,
+                        port,
+                        member.key,
+                        member.member
+                    );
+                    // 服务随会话存活：Drop 时 abort 本任务。
+                    std::future::pending::<()>().await;
+                    drop(server);
+                }
+                Err(e) => log::warn!("P13 40B 校时服务启动失败 {}:{}: {e}", local_bind, port),
+            }
+        });
+        self.timer_task = Some(task);
+    }
+
+    /// 把收到的 TIME_OFFSET 提交到组时间线（首个候选值被全员复用，见 `group` 模块）。
+    fn commit_group_offset(&mut self, value_us: i64, kind: CommitKind, media_position: u64) {
+        let Some(member) = self.group.clone() else {
+            return;
+        };
+        let commit = group::commit_time_offset(&member.key, &member.member, kind, media_position, value_us);
+        log::info!(
+            "P13 组 TIME_OFFSET 已提交: {} µs（组 {} / 成员 {} / kind={} / 代次 {} / ordinal {} / 播放截止 {} µs）",
+            commit.value_us,
+            member.key,
+            member.member,
+            kind.as_str(),
+            commit.generation,
+            commit.ordinal,
+            commit.deadline_us
+        );
+    }
+
+    /// 组级控制广播（协议 §8.3）：Pause/Resume 是唯一走组代次广播的命令族。
+    fn bump_group(&mut self, control: &str) {
+        let Some(member) = self.group.clone() else {
+            return;
+        };
+        let generation = group::bump_generation(&member.key, CommitKind::GroupResume);
+        log::info!("P13 组控制广播: {control}（组 {}，代次 {generation}）", member.key);
     }
 
     pub fn process(&mut self, message: &RtspMessage) -> RtspTransition {
@@ -308,6 +393,8 @@ impl ReceiverRtspSession {
                 value & 0xFF
             );
             self.timer_endpoint = Some((address, port));
+            // P13：手机把虚拟音箱当 40B 校时服务器，收到端点后即开服务。
+            self.start_timer_server(port);
         }
 
         let mut extra: Vec<(String, String)> = Vec::new();
@@ -413,7 +500,9 @@ impl ReceiverRtspSession {
 
     fn time_offset(&mut self, message: &RtspMessage) -> Result<RtspTransition, ProtocolError> {
         let cseq = self.expect_method(message, "TIME_OFFSET")?;
-        self.time_offset_us = Some(self.parse_time_offset(message)?);
+        let value_us = self.parse_time_offset(message)?;
+        self.time_offset_us = Some(value_us);
+        self.commit_group_offset(value_us, CommitKind::Initial, 0);
         let mut writes = vec![self.response(cseq, Vec::new(), Vec::new())?];
         // 手机切换投送目标时会跳过 SETUP（复用上一会话的 RTP 绑定），
         // 导致新连接的媒体 socket 收不到数据（pes_completed=0 → ffmpeg 退出）。
@@ -452,15 +541,20 @@ impl ReceiverRtspSession {
                 true,
             )),
             "TIME_OFFSET" => {
-                self.time_offset_us = Some(self.parse_time_offset(message)?);
+                let value_us = self.parse_time_offset(message)?;
+                self.time_offset_us = Some(value_us);
+                self.commit_group_offset(value_us, CommitKind::TransportRecovery, 0);
                 Ok(RtspTransition::ok(vec![self.response(cseq, Vec::new(), Vec::new())?], "time offset accepted", true))
             }
             "VIDEO_LATENCY" => Ok(RtspTransition::ok(vec![], "VIDEO_LATENCY observed", true)),
-            "PAUSE" | "PLAY" => Ok(RtspTransition::ok(
-                vec![self.response(cseq, Vec::new(), Vec::new())?],
-                "playback control acknowledged",
-                true,
-            )),
+            "PAUSE" | "PLAY" => {
+                self.bump_group(method);
+                Ok(RtspTransition::ok(
+                    vec![self.response(cseq, Vec::new(), Vec::new())?],
+                    "playback control acknowledged",
+                    true,
+                ))
+            }
             "TEARDOWN" => {
                 self.phase = RtspPhase::Stopped;
                 Ok(RtspTransition::ok(vec![self.response(cseq, Vec::new(), Vec::new())?], "TEARDOWN acknowledged", false))
@@ -531,5 +625,14 @@ impl ReceiverRtspSession {
             )));
         }
         Ok(())
+    }
+}
+
+impl Drop for ReceiverRtspSession {
+    fn drop(&mut self) {
+        // P13：校时服务随会话存活，会话结束必须停掉，避免端口泄漏。
+        if let Some(task) = self.timer_task.take() {
+            task.abort();
+        }
     }
 }

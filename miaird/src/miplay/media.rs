@@ -440,6 +440,8 @@ impl FfmpegDecoder {
         ap2_target: Option<&str>,
         speaker_name: &str,
         output_ctl: tokio::sync::watch::Receiver<crate::audio::OutputCtrl>,
+        // P13 多设备同步：组时间线成员；`Some` 时首个音频块按组截止时刻释放。
+        group: Option<crate::miplay::group::GroupMember>,
     ) -> MediaResult<Self> {
         let mut child = Command::new(ffmpeg)
             .args([
@@ -545,6 +547,8 @@ impl FfmpegDecoder {
 
         let first_input_shared = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
         let task_first_input = first_input_shared.clone();
+        // P13：组时间线成员（首个 PCM 块按组截止时刻释放后即置 None）。
+        let mut group_gate = group;
         let pcm_task = tokio::spawn(async move {
             let mut ap2_tx = ap2_tx;
             let mut buf = vec![0u8; PCM_READ_SIZE];
@@ -589,6 +593,35 @@ impl FfmpegDecoder {
                         crate::web::note_pcm_activity();
                         if crate::web::capture_enabled() && wav.write_all(chunk).is_ok() {
                             data_bytes = data_bytes.saturating_add(n as u32);
+                        }
+                        // P13 多设备同步：首个音频块按组时间线截止时刻释放，
+                        // 同组所有虚拟音箱因此从同一时刻开始播放。
+                        if let Some(member) = group_gate.take() {
+                            let waited = crate::miplay::group::wait_for_deadline(
+                                &member,
+                                std::time::Duration::from_millis(200),
+                                std::time::Duration::from_millis(3_000),
+                            )
+                            .await;
+                            if let Some(waited) = waited {
+                                if waited > 0 {
+                                    log::info!(
+                                        "P13 组调度等待 {} ms 后开播（组 {} / 成员 {}）",
+                                        waited / 1000,
+                                        member.key,
+                                        member.member
+                                    );
+                                }
+                            }
+                            if let Some(skew) =
+                                crate::miplay::group::note_first_output(&member.key, &member.member)
+                            {
+                                log::info!(
+                                    "P13 首输出同步误差: {skew} µs（组 {} / 成员 {}）",
+                                    member.key,
+                                    member.member
+                                );
+                            }
                         }
                         if let Some(tx) = ap2_tx.as_ref() {
                             match tx.try_send(chunk.to_vec()) {
