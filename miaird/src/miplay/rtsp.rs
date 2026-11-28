@@ -336,8 +336,10 @@ impl ReceiverRtspSession {
                 RtspPhase::AwaitingOptionsAck => self.options_ack(message),
                 RtspPhase::AwaitingSetupAck => self.setup_ack(message),
                 RtspPhase::AwaitingPlayAck => self.play_ack(message),
-                // 已进入 Ready 后收到的 200 是对我方补发请求的确认，不需要再回包。
-                _ => Ok(RtspTransition::ok(vec![], "late response ignored", false)),
+                // 已进入 Ready 后收到的 200 是对我方请求的确认：若带 Session
+                // 头则补绑会话（TIME_OFFSET 可能先于该 200 到达，错过
+                // AwaitingSetupAck 窗口；不绑定会被手机 TEARDOWN，媒体断流）。
+                _ => Ok(self.late_response(message)),
             };
         }
         let method = message.start_line.split(' ').next().unwrap_or("");
@@ -475,6 +477,26 @@ impl ReceiverRtspSession {
             "SETUP requested",
             false,
         ))
+    }
+
+    /// Ready 态收到的迟到我方请求响应：若带 `Session` 头则补绑会话 id。
+    ///
+    /// 场景（P13 组播副成员实测）：手机对副成员的时序是 SETUP 触发 → 我方
+    /// SETUP → 手机 TIME_OFFSET 与 200 OK 几乎同时到达，TIME_OFFSET 先进
+    /// Ready，随后 200 OK 落入 Ready 态。此前直接忽略导致 `session_id` 恒为
+    /// `None`，手机随即 TEARDOWN、媒体流断（pes_completed=99 后停发）。
+    fn late_response(&mut self, message: &RtspMessage) -> RtspTransition {
+        if let Some(session_header) = message.header("Session") {
+            let session_id = session_header.split(';').next().unwrap_or("").trim();
+            if !session_id.is_empty() && session_id.bytes().all(|b| b.is_ascii_digit()) {
+                if self.session_id.is_none() {
+                    self.session_id = Some(session_id.to_string());
+                    log::info!("WFD 迟到响应补绑会话: {session_id}");
+                }
+                return RtspTransition::ok(vec![], "late response session absorbed", false);
+            }
+        }
+        RtspTransition::ok(vec![], "late response ignored", false)
     }
 
     fn setup_ack(&mut self, message: &RtspMessage) -> Result<RtspTransition, ProtocolError> {
