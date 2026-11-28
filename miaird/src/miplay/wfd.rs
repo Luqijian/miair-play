@@ -37,7 +37,10 @@ async fn connect_bound(local: Ipv4Addr, peer: SocketAddr) -> Result<(TcpStream, 
     socket
         .bind(SocketAddr::new(IpAddr::V4(local), 0))
         .map_err(|e| format!("绑定虚拟 IP {local} 失败: {e}"))?;
-    let stream = tokio::time::timeout(Duration::from_secs(5), socket.connect(peer))
+    // P13 修复：真机复测出现"卡连接中"——手机 OPEN 后回连偶发超过 5s 超时，
+    // 会话在建流前就被放弃。放宽到 12s，覆盖手机 TCP 接受较慢的情况；
+    // 仍有上界，不会让死连接无限挂起。
+    let stream = tokio::time::timeout(Duration::from_secs(12), socket.connect(peer))
         .await
         .map_err(|_| format!("WFD 回连 {peer} 超时"))?
         .map_err(|e| format!("WFD 回连 {peer} 失败: {e}"))?;

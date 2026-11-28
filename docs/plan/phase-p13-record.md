@@ -62,3 +62,20 @@ P13 按规划范围交付并达到可验证的客观同步指标（两成员首�
 - **WebUI 假健康**：speakers.online=true / sessions=N / nowPlaying 进度 1.0 全为入站/控制通道口径，与出声无关；`airplayTargets.online:false` 与之矛盾。
 
 ⇒ **P13 应从"已交付"降级为"未通过真机验收"**；修复优先级：①接收端接真实 ALSA sink ②output.rs 断连退出 ③补 classic :5001 接收端 ④修 TV aircast↔Cast 绑定 ⑤修 P13C 端口占位符并拆分多接收端 ⑥抓包闭合手机侧"连不上/1s即断"时序 ⑦修 WebUI 可观测性。完整证据见 `phase-p13-live-test-report.md`。
+
+## 5. ✅ 动手修复 + 真机复验（2026-11-28）
+
+> §4 的 7 条缺陷已动手修复 6 条并真机复验通过；第 4 条（TV 腿）属第三方阻塞未修。逐项回执见 `.handoff/HANDOFF.md` §4.2，代码级根因见 `phase-p13-live-test-report.md` §9。
+
+| # | 缺陷 | 修复 | 真机复验 |
+|---|---|---|---|
+| 1 | 接收端无真实声卡、`-o stdout` 不 drain | 三接收端改 `-o alsa -- -d null`（ALSA null 实时 drain） | P13A `audio block` 持续递增（~262 块/秒，累计 3356+），PCM 实时消费确认；物理出声仍需真声卡（主机无 `/dev/snd`） |
+| 2 | AP2 断连僵尸刷屏 | `output.rs` `is_fatal_transport_error()` + meta_tick 命中即 `break 'main`；`orchestrator.teardown` 必停 PTP | "下发失败"刷屏计数 0（原 9005 条） |
+| 3 | classic :5001 接收端缺失 | 新增 `sp-classic`（:5001，classic 协议，共享 nqptp） | netstat :5001 监听；`raop_play connected to .2:5001`；`alsa: write` 1715 次/8s |
+| 4 | TV aircast↔SHIELD Cast 绑定 | **未修（第三方阻塞）** | SHIELD mediashell `Unable to determine which app to bind to` 死循环；待用户决策装原生 AirPlay app 或调 aircast |
+| 5 | P13C 占位符 + 单 :7000 | 占位符→`:7001`，新增独立 `sp-ap2c` | P13C 隔离投放 12s+，`outputAlive=2`；遗留多成员组 deadline 复用致 165s 同步误差（`group.rs`，另案） |
+| 6 | 手机侧 1s 即断 / 回连超时 | `wfd.rs` connect 超时 5s→12s；建连即下发 100% 满音量基线 | P13A 持续 40s+ 不再 1s 断；音量 `Output Level -54.89dB → 0.00dB` |
+| 7 | WebUI 假健康 | `OutputGuard` + `note_output_activity` 覆盖三条输出路径；会话归零 `reset_outputs()` 兜底 | 投送中 `ok=true/sessions=1/outputAlive=1`；切回本机 3s 内 `outputAlive=0` |
+
+验证环境：`cargo check --features ap2_std` 通过；`cargo test --features ap2_std --lib` 134 passed / 0 failed（新增 2 单测）；镜像经 `Dockerfile.p1.nobuildkit` 重建为 `84796c9223ad`（服务器无 buildx）。**P13 结论更新：6/7 缺陷修复并真机验证，具备"部分通过"基础；TV 腿待第三方决策，多成员组同步误差另案。**
+

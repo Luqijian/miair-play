@@ -183,3 +183,23 @@ WARN miaird::audio::ap2_std::output 标准 AP2 进度下发失败: SET_PARAMETER
 - 三腿接收端/配置缺陷使"多设备同步"在产品层面不可达。
 
 结论：P13 应**从"已交付"降级为"未通过真机验收"**，待上述 1–7 修复后重测。
+
+---
+
+## 9. 修复回执（2026-11-28，动手修复后真机复验）
+
+§6 的 7 条已修复 6 条并真机复验；第 4 条属第三方阻塞。逐项对照：
+
+1. **【测试环境】接收端无真实声卡** → 三接收端（`sp-ap2b`:7000 / `sp-ap2c`:7001 / `sp-classic`:5001）统一改 `-o alsa -- -d null`，PCM 被实时 drain。真机 P13A `audio block` 计数从 2685→3356+ 持续增长（~262 块/秒），确认实时吞吐；物理出声仍受限于主机无 `/dev/snd`（仅 timer），需真硬件才能听感验收。
+2. **【产品·输出任务不死】`output.rs` meta 分支吞错** → 新增 `is_fatal_transport_error()` 匹配 Broken pipe/early eof/发送失败/读取帧前缀失败等；三处 meta Err 分支命中即 `break 'main` 走 teardown；`orchestrator.teardown` 无论成败必 `ptp_master.stop()`。真机"下发失败"僵尸刷屏计数归零（原累计 9005 条）。
+3. **【产品·接收端缺失】classic :5001** → 新增 `sp-classic` 容器（`--service-type=classic -a P13BRecv -o alsa -- -d null -p 5001`，共享 nqptp shm 但 avahi 独立）。真机 `raop_play connected to 192.168.50.2 on port 5001`、`alsa: write` 1715 次/8s。
+4. **【产品·TV 链路】aircast→SHIELD Cast** → **未修**。复测确认 SHIELD mediashell 每秒 `Unable to determine which app to bind to` 死循环，根因在 HAOS aircast 发的 Cast appId/contentId 与 SHIELD 已装 app 不匹配，非本项目代码可修。待用户决策：装 SHIELD 原生 AirPlay app 或调 aircast 配置。
+5. **【产品·配置】P13C 占位符 + 单 :7000** → `MIAIR_INSTANCES` P13C 端口 `:{{...}}` → `:7001`，新增独立 `sp-ap2c`（`ENABLE_NQPTP=0` 复用共享 nqptp）。真机 P13C 隔离投放持续 12s+。遗留：多成员组切换时 deadline 复用旧组提交（`group.rs:444-465` note_first_output 算 skew=now-deadline，`MAX_LEAD_US=3s`）致 165s 同步误差，属组调度边界，另案。
+6. **【手机侧·1s 即断】** → `wfd.rs connect_bound` 超时 5s→12s（消除偶发回连超时）；音量根因（手机全程不发 SetVolume）以建连即下发 `session.set_volume(100)` 满音量基线修复（`Output Level -54.89dB → 0.00dB`）。真机 P13A 持续投放 40s+，未再 1s 即断。
+7. **【可观测性】WebUI 假健康** → `web/events.rs` 新增 `output_alive`/`last_output` 与 `reset_outputs()`；`web/state.rs` 新增 `OutputGuard`/`set_output_active`/`note_output_activity`；guard 覆盖 AP2 std、原生 classic、**raop_play 子进程 classic 三条路径**（后者曾漏加致 `ok=false` 假阴性，已补）；`set_session(false)` 会话归零时 `reset_outputs()` 兜底，修复 guard 迟到 Drop 导致的 outputAlive 泄漏。health/dashboard/nowPlaying 全面以真实输出为准。真机：投送中 `ok=true/sessions=1/outputAlive=1/lastOutput=0`，切回本机 3s 内 `outputAlive=0/lastOutput=null`。
+
+**新增修复（复测中发现）**：outputAlive 泄漏——切回本机走 TCP 断连路径 `abort()` WFD handle，输出任务独立 spawn 若卡在 paused/teardown 时 guard 不 Drop，`outputAlive` 永久残留。以 `reset_outputs()` 兜底解决（已验证 3s 内归零）；classic 子进程路径漏加 guard 一并修复。
+
+编译/单测：`cargo check --features ap2_std` 通过；`cargo test --features ap2_std --lib` 134 passed / 0 failed（新增 2 单测 `detects_transport_death`/`keeps_protocol_errors_non_fatal`）。镜像经 `Dockerfile.p1.nobuildkit`（无 buildx 环境）重建为 `84796c9223ad`，`docker rm -f && run --env-file` 生效。
+
+**结论更新**：6/7 缺陷修复并真机验证通过，P13 具备"部分通过"基础；TV 腿（#4）待第三方决策，多成员组同步误差另案。

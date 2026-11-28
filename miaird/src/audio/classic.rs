@@ -79,6 +79,11 @@ pub async fn run_classic_output(
     }
 
     let (mut child, mut stdin) = spawn_raop(&args).await?;
+    // P13 修复：raop_play 子进程路径同样需要真实输出存活信号。
+    // 此前 guard 只加在 run_native_classic，导致 MIAIR_CLASSIC_NATIVE 未启用时
+    // classic 腿真在推流却 outputAlive=0、health.ok=false 的假阴性。
+    // Guard 覆盖正常 break / return Err 路径，长暂停重建子进程不影响其生命周期。
+    let _output_guard = crate::web::OutputGuard::new();
     let mut resampler = Resampler::new();
     let mut first = true;
     let mut sent_bytes: u64 = 0;
@@ -204,6 +209,7 @@ pub async fn run_classic_output(
                     break;
                 }
                 sent_bytes += pcm.len() as u64;
+                crate::web::note_output_activity();
                 if first {
                     first = false;
                     log::info!("classic RAOP 首个 PCM 块已推送 ({}B @44.1k)", pcm.len());
@@ -300,6 +306,8 @@ async fn run_native_classic(
 ) -> Result<(), String> {
     let mut sender = native_connect(host, port).await?;
     log::info!("classic RAOP 原生发送端已连接 → {host}:{port}（无 raop_play 子进程）");
+    // P13 修复：与手机控制通道解耦的真实输出健康信号（Guard 覆盖所有退出路径）。
+    let _output_guard = crate::web::OutputGuard::new();
 
     let mut resampler = Resampler::new();
     let mut pending: Vec<u8> = Vec::new();
@@ -380,6 +388,7 @@ async fn run_native_classic(
                         log::warn!("原生 RAOP 写帧失败: {e}");
                         return Err(format!("原生 RAOP 写帧失败: {e}"));
                     }
+                    crate::web::note_output_activity();
                     sent_frames += 1;
                     if first {
                         first = false;

@@ -307,14 +307,23 @@ impl OrchestratedSession {
     }
 
     /// 结束：TEARDOWN {}（销毁流）。
+    ///
+    /// P13 修复：对端已断连时 TEARDOWN 发送必然失败（Broken pipe / early eof）。
+    /// 这种情况不再把错误上抛，且**无论如何都先停掉 PTP master**，避免输出任务
+    /// 因 teardown 失败而无法干净收尾、时钟线程泄漏。
     pub async fn teardown(mut self) -> Result<(), String> {
         let cseq = self.control.next_cseq();
         let req = RtspRequest::new("TEARDOWN", &format!("rtsp://{}", self.session_id), cseq);
-        let resp = self.control.send_request(&req).await?;
-        require_200(&resp, "TEARDOWN")?;
+        let send_res = self.control.send_request(&req).await;
+        self.ptp_master.stop(); // 无论对端存活与否都停钟（P13 断连收尾）
         self.phase = Phase::Torndown;
-        self.ptp_master.stop(); // 停止 PTP master（先 TEARDOWN 再停钟）
-        Ok(())
+        match send_res {
+            Ok(resp) => require_200(&resp, "TEARDOWN"),
+            Err(e) => {
+                log::warn!("标准 AP2 TEARDOWN 发送失败（对端可能已断开，按已收尾处理）: {e}");
+                Ok(())
+            }
+        }
     }
 
     pub fn phase(&self) -> Phase {

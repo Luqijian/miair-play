@@ -96,12 +96,58 @@ pub fn set_session(active: bool) {
             app.bus.session_up();
         } else {
             app.bus.session_down();
+            // P13 兜底：控制会话归零时强制清零输出存活信号。
+            // 输出任务卡在 paused/teardown 时 OutputGuard 不会 Drop，
+            // 若不强制清零会导致 outputAlive 永久残留、WebUI 假健康。
+            if app.bus.sessions() == 0 {
+                app.bus.reset_outputs();
+            }
             // 会话结束即丢弃元数据与封面，避免下一会话沿用上一首的残留
             if let Ok(mut guard) = app.media_info.lock() {
                 *guard = None;
             }
             crate::artwork::clear();
         }
+    }
+}
+
+/// 输出任务健康信号（P13 修复）：与入站控制通道 `set_session` 严格区分。
+/// 由各输出任务在建立成功时置 true、收尾时置 false；WebUI 据此区分
+/// "手机连着"与"真的在往接收端推流"。
+pub fn set_output_active(active: bool) {
+    if let Some(app) = state() {
+        if active {
+            app.bus.output_up();
+        } else {
+            app.bus.output_down();
+        }
+    }
+}
+
+/// 每次成功向接收端推送一帧都刷新（严格区分入站 PCM 的 note_pcm_activity）。
+pub fn note_output_activity() {
+    if let Some(app) = state() {
+        app.bus.note_output();
+    }
+}
+
+/// 输出任务生命周期守卫：构造即标记活着，Drop 必然标记收尾，
+/// 覆盖 `break` / `return Err` / panic 之外的所有正常退出路径。
+pub struct OutputGuard;
+impl OutputGuard {
+    pub fn new() -> Self {
+        set_output_active(true);
+        Self
+    }
+}
+impl Default for OutputGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Drop for OutputGuard {
+    fn drop(&mut self) {
+        set_output_active(false);
     }
 }
 

@@ -15,9 +15,10 @@ mod events;
 mod state;
 
 pub use state::{
-    capture_enabled, init, media_info, note_pcm_activity, push_log, report_peak, saved_settings,
-    saved_string, saved_u16, set_capture_enabled, set_media_info, set_media_position, set_session,
-    state, emit, InstanceConfig, MediaInfo, AppState, WebLogger,
+    capture_enabled, init, media_info, note_output_activity, note_pcm_activity, push_log,
+    report_peak, saved_settings, saved_string, saved_u16, set_capture_enabled, set_media_info,
+    set_media_position, set_output_active, set_session, state, emit, InstanceConfig, MediaInfo,
+    AppState, OutputGuard, WebLogger,
 };
 
 use std::convert::Infallible;
@@ -240,11 +241,16 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
                 "name": c.name,
                 "address": c.address,
                 "port": c.port,
-                "online": app.bus.sessions() > 0,
+                // P13 修复：online 不再只看控制通道 sessions（手机握手），
+                // 必须同时有真实输出任务活着才算"在线"。
+                "online": app.bus.sessions() > 0 && app.bus.outputs_alive() > 0,
                 "target": target,
                 // 目标带 classic:// 前缀 = Classic RAOP，其余按 AP2 直推
                 "mode": if target.starts_with("classic://") { "classic" } else { "ap2" },
                 "sessions": app.bus.sessions(),
+                // 诚实信号：控制腿会话数 vs 真实输出任务数，分开呈现。
+                "controlSessions": app.bus.sessions(),
+                "outputAlive": app.bus.outputs_alive(),
             })
         })
         .collect();
@@ -360,6 +366,10 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
         "elapsed": mmss(elapsed_secs),
         "duration": duration_text,
         "progress": progress,
+        // P13 修复：元数据进度来自手机，即便无声也会走到 1.0。
+        // playing 以"控制会话 + 真实输出任务"双条件为准，避免"已播完"假象。
+        "playing": sessions > 0 && app.bus.outputs_alive() > 0,
+        "outputAlive": app.bus.outputs_alive(),
         // 未实测码率，恒量 1411kbps 是假数据 → 置 null（前端显示 "—"）
         "bitrateKbps": Value::Null,
         "since": clock(),
@@ -399,6 +409,10 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
             "version": crate::VERSION,
             "uptimeSeconds": app.started_at.elapsed().as_secs(),
             "sessions": sessions,
+            // P13 修复：分开暴露控制腿会话与真实输出任务，避免假健康。
+            "controlSessions": sessions,
+            "outputAlive": app.bus.outputs_alive(),
+            "lastOutputSecondsAgo": app.bus.last_output().map(|s| s.elapsed().as_secs()),
             "pcmPeak": app.bus.pcm_peak(),
             "captureEnabled": capture_enabled(),
             "artworkVersion": artwork_version,
@@ -428,14 +442,19 @@ async fn health(State(app): State<Arc<AppState>>) -> Json<Value> {
         .bus
         .media_since()
         .map(|s| s.elapsed().as_secs());
+    // P13 修复：有会话但没有任何输出任务活着 = 播放链路不健康；空闲时视为健康。
+    let chain_healthy = app.bus.outputs_alive() > 0 || app.bus.sessions() == 0;
     Json(json!({
-        "ok": true,
+        "ok": chain_healthy,
         "version": crate::VERSION,
         "instances": count,
         "uptimeSeconds": app.started_at.elapsed().as_secs(),
         // 最近一帧 PCM 距今秒数；从未收到 PCM 时为 null
         "lastPcmSecondsAgo": last_pcm_secs_ago,
         "sessions": app.bus.sessions(),
+        // P13 修复：输出侧真实健康（与入站 PCM / 控制会话严格区分）。
+        "outputAlive": app.bus.outputs_alive(),
+        "lastOutputSecondsAgo": app.bus.last_output().map(|s| s.elapsed().as_secs()),
     }))
 }
 

@@ -126,13 +126,24 @@ cd /e/Project/miair_play/webui && npm run build
 
 ## 4.1 P13 修复待办（真机复测暴露，按优先级；详见 `phase-p13-live-test-report.md` §6）
 
-1. [ ] **接收端接真实声卡**（阻断真声验证）：sp-ap2b 现 `-o stdout` 且容器无 `/dev/snd` → 改 `-o alsa`/`-o pulse` 并挂载宿主声卡，或换带 ALSA sink 的接收端；否则任何"无声"都不可判。
-2. [ ] **修 AP2 输出断连不死**：`miaird/src/audio/ap2_std/output.rs:118-156` meta_tick 分支对 `发送失败/Broken pipe/early eof/读取帧长度前缀失败` 应 `break` 走 teardown 或返回 Err（对照 `push_alac` 已 `return Err`）。
-3. [ ] **补 classic :5001 接收端**：sp-ap2b run.sh 仅起 :7000 AP2；需同时拉起 `shairport-sync -a P13BRecv -o <真实sink> -p 5001`（注意 nqptp 319/320 冲突）。
-4. [ ] **修 TV 腿 aircast↔SHIELD Cast 绑定**：SHIELD mediashell `Unable to determine which app to bind to`；需查 aircast cast 的 appId/contentId 与 SHIELD 已装接收 app 的匹配，或改用 SHIELD 原生 AirPlay app（需用户批准装）。
-5. [ ] **修 P13C 配置**：`MIAIR_INSTANCES` 中 P13C target 端口未替换占位符；且三 AP2 腿共用单 :7000，需拆成多接收端（每虚拟音箱各自端口/主机）。
-6. [ ] **闭合手机侧时序**：投送"卡连接 / 1s 即断（~99 PES/172KB）"，WFD 回连超时；抓包闭合 MiPlay/WFD 组注册与媒体腿生命周期。
-7. [ ] **修 WebUI 可观测性**：健康/online/sessions/nowPlaying 改为以"实际输出成功"为准（`mod.rs:243` vs `:291` 两口径统一；`output` 死亡要 `session_down` 降级）。
+> **2026-11-28 动手修复完成情况见 §4.2（6/7 已修并真机验证，第 4 项属第三方阻塞）。**
+
+1. [x] **接收端接真实声卡**（阻断真声验证）：sp-ap2b 改 `-o alsa -- -d null`（ALSA null 后端实时 drain，替代 `-o stdout` 无 drain 堆积）。主机无物理声卡，`/dev/snd` 仅 timer；物理出声需真硬件，但 PCM 实时消费已客观验证（audio block 持续递增 ~262 块/秒）。
+2. [x] **修 AP2 输出断连不死**：`output.rs` 加 `is_fatal_transport_error()`，meta_tick 三处 Err 分支命中传输层错误即 `break 'main` 走 teardown；orchestrator `teardown` 无论成败都 `ptp_master.stop()`。真机"下发失败"僵尸刷屏计数归零。
+3. [x] **补 classic :5001 接收端**：新增 `sp-classic`（`--service-type=classic -a P13BRecv -o alsa -p 5001 -- -d null`），netstat 确认 :5001 监听；P13B `raop_play connected to .2:5001`，`alsa: write` 1715 次/8s。
+4. [ ] **修 TV 腿 aircast↔SHIELD Cast 绑定**（第三方阻塞，未修）：SHIELD mediashell `Unable to determine which app to bind to` 死循环。根因在 HAOS aircast 插件发的 Cast appId/contentId 与 SHIELD 已装接收 app 不匹配；非本项目代码可修。可选路径：改用 SHIELD 原生 AirPlay app（需用户批准装）或调整 aircast 配置——待用户决策。
+5. [x] **修 P13C 配置**：`MIAIR_INSTANCES` P13C 端口占位符→`:7001`；新增独立接收端 `sp-ap2c`（`ENABLE_NQPTP=0` 复用共享 nqptp shm，avahi 独立）。P13C 隔离投放成功持续 12s+。遗留：多成员组切换时 deadline 复用旧组提交致 165s 同步误差（`group.rs:444-465`），属组调度边界，另案跟进。
+6. [x] **闭合手机侧时序**：`wfd.rs` connect 超时 5s→12s（消除偶发回连超时）；P13A 真机持续投放 40s+，`audio block` 计数持续增长，未再 1s 即断。音量根因（手机全程不发 SetVolume）以建连即下发 100% 满音量基线修复。
+7. [x] **修 WebUI 可观测性**：health/online/nowPlaying 改为以真实输出为准（新增 `outputAlive`/`lastOutputSecondsAgo`/`playing`/`controlSessions`）；`OutputGuard` + `note_output_activity()` 覆盖 AP2/原生 classic/**classic 子进程三条路径**；`set_session(false)` 会话归零时 `reset_outputs()` 兜底强制清零，修复 guard 迟到 Drop 导致的 outputAlive 泄漏。真机：投送中 `ok=true/sessions=1/outputAlive=1`，切回本机 3s 内 `outputAlive=0`。
+
+## 4.2 修复验证回执（2026-11-28）
+
+- **代码改动**（本地 `E:\Project\miair_play`，已 scp 同步服务器 `/root/docker/miair_play`）：`audio/ap2_std/output.rs`、`audio/ap2_std/orchestrator.rs`、`audio/classic.rs`、`miplay/wfd.rs`、`web/{events,state,mod}.rs`。新增 2 个单测（`detects_transport_death`/`keeps_protocol_errors_non_fatal`）。
+- **编译/单测**：`cargo check --features ap2_std` 通过；`cargo test --features ap2_std --lib` 134 passed / 0 failed。
+- **镜像**：服务器 Docker 无 buildx，用 `Dockerfile.p1.nobuildkit`（`COPY --chmod` 拆为 `COPY`+`RUN chmod`）重建，最终 `miair_play-miaird:latest` = `84796c9223ad`；`docker rm -f miair-p12 && docker run --env-file` 重建生效（`restart` 不换镜像）。
+- **接收端部署**：`sp-ap2b`(:7000, ENable_NQPTP=1)、`sp-ap2c`(:7001, `ENABLE_NQPTP=0` 共享 `/tmp/nqptp-shared:/dev/shm`)、`sp-classic`(:5001) 均 `-o alsa -- -d null`。
+- **真机复测**（手机 b9106c1 / 1080×2340）：P13A 持续 40s+（audio block 3356 递增）、P13B classic 真推流、音量满档（`Output Level 0.00 dB`，修复前 -54.89 dB）、切回本机 outputAlive 3s 内归零、僵尸刷屏 0。
+- **遗留**：①第 4 项 TV 腿第三方阻塞（待用户决策）；②P13C 多成员组 165s 同步误差（`group.rs` deadline 复用，另案）；③物理出声需真声卡（当前 ALSA null 仅证明 PCM 被实时 drain）。
 
 ## 5. 关键决策与约束（勿推翻）
 

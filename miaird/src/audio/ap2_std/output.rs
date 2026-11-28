@@ -22,6 +22,51 @@ fn split_ap2_target(target: &str) -> (String, u16) {
     }
 }
 
+/// 判定一条错误是否为「传输层致命错误」（TCP 已断/对端关闭/超时）。
+///
+/// `transport.rs` 当前把所有错误都包成 `String`，协议层错误（如 `返回 4xx`）
+/// 与传输层错误混在一起。这里按 transport.rs 实际产生的错误文案识别致命类，
+/// 使 meta_tick 在连接死亡时能立即退场，而不是每 500ms 刷一条 warn 永不退出
+/// （P13 真机复测：初始现场累计 9005 条 Broken pipe）。
+fn is_fatal_transport_error(err: &str) -> bool {
+    const FATAL: &[&str] = &[
+        "发送失败",              // transport.rs:72  write_all → Broken pipe / reset
+        "发送超时",              // transport.rs:71
+        "读取帧长度前缀失败",    // transport.rs:83  read_exact → early eof
+        "读取帧长度前缀超时",    // transport.rs:82
+        "读取密文失败",          // transport.rs:92
+        "密文超时",              // transport.rs:91
+        "TCP 连接失败",          // transport.rs:43 / orchestrator step1
+        "TCP 连接超时",          // transport.rs:42 / orchestrator step1
+        "Broken pipe",
+        "early eof",
+        "Connection reset",
+        "connection reset",
+    ];
+    FATAL.iter().any(|marker| err.contains(marker))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_fatal_transport_error as fatal;
+
+    #[test]
+    fn detects_transport_death() {
+        assert!(fatal("SET_PARAMETER rtsp://x 发送失败: Broken pipe (os error 32)"));
+        assert!(fatal("进度下发失败: SET_PARAMETER rtsp://x 发送失败: Connection reset by peer"));
+        assert!(fatal("读取帧长度前缀失败: early eof"));
+        assert!(fatal("GET /info 发送超时"));
+        assert!(fatal("[step1] TCP 连接失败: refused"));
+    }
+
+    #[test]
+    fn keeps_protocol_errors_non_fatal() {
+        assert!(!fatal("SET_PARAMETER metadata 返回 400"));
+        assert!(!fatal("当前阶段 Flushed 不可推流"));
+        assert!(!fatal("封面为空"));
+    }
+}
+
 /// 标准 AP2 audio-only 原生输出主循环。
 pub async fn run_native_ap2_std(
     target: &str,
@@ -53,11 +98,23 @@ pub async fn run_native_ap2_std(
     log::info!(
         "标准 AP2 原生发送端已连接 → {host}:{port}（PTP, type96 ALAC, 无私有兼容路径）"
     );
+    // P13 修复：输出任务真实存活信号（与手机控制通道 sessions 解耦）。
+    // Guard 在任意退出路径 Drop 时自动降级，避免"输出死了 UI 还显示健康"。
+    let _output_guard = crate::web::OutputGuard::new();
 
     let mut resampler = Resampler::new();
     let mut pending = Vec::<u8>::new();
     let mut paused = false;
     let mut applied_volume: Option<u32> = None;
+    // P13 修复：手机在整段投送中通常不发 SetVolume，接收端保持 shairport 默认
+    // -24 AirPlay dB（换算输出≈-54.89dB，几乎静音）。建连即下发满音量作为基线，
+    // 后续真收到 state.volume 再覆盖，避免"帧到了却听不见"。
+    if let Err(e) = session.set_volume(100).await {
+        log::warn!("标准 AP2 初始音量基线下发失败: {e}");
+    } else {
+        applied_volume = Some(100);
+        log::info!("标准 AP2 初始音量基线已下发: 100%");
+    }
     let mut sent_frames: u64 = 0;
     let mut first = true;
 
@@ -71,7 +128,7 @@ pub async fn run_native_ap2_std(
     let mut meta_tick = tokio::time::interval(Duration::from_millis(500));
     meta_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    loop {
+    'main: loop {
         tokio::select! {
             biased;
             _ = ctl.changed() => {
@@ -127,6 +184,10 @@ pub async fn run_native_ap2_std(
                         .set_metadata(&info.title, &info.artist, &info.album, dur_ms)
                         .await
                     {
+                        if is_fatal_transport_error(&e) {
+                            log::warn!("标准 AP2 元数据下发连接已断，结束输出任务: {e}");
+                            break 'main;
+                        }
                         log::warn!("标准 AP2 元数据下发失败: {e}");
                     } else {
                         log::info!(
@@ -139,6 +200,10 @@ pub async fn run_native_ap2_std(
                 if let Some(art) = crate::artwork::snapshot() {
                     if art.version != last_art && !art.bytes.is_empty() {
                         if let Err(e) = session.set_artwork(&art.bytes).await {
+                            if is_fatal_transport_error(&e) {
+                                log::warn!("标准 AP2 封面上传连接已断，结束输出任务: {e}");
+                                break 'main;
+                            }
                             log::warn!("标准 AP2 封面上传失败: {e}");
                         } else {
                             log::info!("标准 AP2 封面已上传 ({}B)", art.bytes.len());
@@ -151,6 +216,10 @@ pub async fn run_native_ap2_std(
                     let pos_ms = info.position_secs as u128 * 1000
                         + info.updated.map(|t| t.elapsed().as_millis()).unwrap_or(0);
                     if let Err(e) = session.set_progress(0, pos_ms as u64, dur_ms).await {
+                        if is_fatal_transport_error(&e) {
+                            log::warn!("标准 AP2 进度下发连接已断，结束输出任务: {e}");
+                            break 'main;
+                        }
                         log::warn!("标准 AP2 进度下发失败: {e}");
                     }
                 }
@@ -170,6 +239,7 @@ pub async fn run_native_ap2_std(
                         log::warn!("标准 AP2 推流失败: {e}");
                         return Err(format!("标准 AP2 推流失败: {e}"));
                     }
+                    crate::web::note_output_activity();
                     sent_frames += 1;
                     if first {
                         first = false;
