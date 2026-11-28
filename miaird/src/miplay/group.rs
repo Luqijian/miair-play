@@ -61,6 +61,16 @@ impl CommitKind {
 /// 把首帧推迟到不可接受的位置；负值视为 0（立即播放）。
 pub const MAX_LEAD_US: i64 = 3_000_000;
 
+/// 组提交的最大有效寿命（30 s）。超过此寿命的提交视为上一投送会话的残留，
+/// 迟到成员不得复用其 deadline——否则切回本机再投时首帧时刻与旧 deadline 相差
+/// 分钟级，客观同步误差被放大到 10^5 µs 量级（真机 2026-11-28：165 s）。
+pub const STALE_COMMIT_US: i64 = 30_000_000;
+
+/// 判断提交是否陈旧（相对 now）。进程单调时钟不回退，故直接相减。
+fn is_stale_commit(at_us: i64, now_us: i64) -> bool {
+    now_us.saturating_sub(at_us) > STALE_COMMIT_US
+}
+
 /// 已提交的组时间偏移。
 #[derive(Clone, Copy, Debug)]
 pub struct Commit {
@@ -364,8 +374,15 @@ pub fn commit_time_offset(
         .entry(key.to_string())
         .or_insert_with(|| GroupState::new(key));
     let slot = (kind.code(), media_position);
-    let commit = if let Some(existing) = group.commits_by_key.get(&slot) {
-        *existing
+    // 陈旧提交（跨会话残留）不得复用：其 at_us 来自上一次投送，deadline 早已过期，
+    // 新会话成员复用后 skew 会被放大到分钟级。只复用新鲜提交。
+    let reuse = group
+        .commits_by_key
+        .get(&slot)
+        .copied()
+        .filter(|c| !is_stale_commit(c.at_us, now));
+    let commit = if let Some(existing) = reuse {
+        existing
     } else {
         group.ordinal += 1;
         let commit = Commit {
@@ -528,6 +545,18 @@ mod tests {
         assert_eq!(deadline_from(1_000, 0), 1_000);
         assert_eq!(deadline_from(1_000, 250_000), 251_000);
         assert_eq!(deadline_from(1_000, MAX_LEAD_US + 5), 1_000 + MAX_LEAD_US);
+    }
+
+    #[test]
+    fn stale_commit_detection_boundary() {
+        // 恰好等于寿命上限仍视为新鲜（不复用条件为严格大于）
+        assert!(!is_stale_commit(1_000, 1_000 + STALE_COMMIT_US));
+        // 超过寿命上限即陈旧——跨会话残留的旧 deadline 必须被丢弃
+        assert!(is_stale_commit(1_000, 1_000 + STALE_COMMIT_US + 1));
+        // 真机观测的 165 s 差距远超阈值
+        assert!(is_stale_commit(3_341_719, 168_481_749));
+        // 时钟不回退，负差值不判陈旧
+        assert!(!is_stale_commit(1_000, 500));
     }
 
     #[test]

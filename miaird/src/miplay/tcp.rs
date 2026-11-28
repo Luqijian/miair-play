@@ -330,8 +330,11 @@ async fn handle_control(
     if let Some(handle) = wfd.take() {
         handle.abort();
     }
-    // P13：会话结束，从组广播表注销本成员。
+    // P13：会话结束，从组广播表注销本成员，并让其离开组时间线：
+    // 组成员一旦残留，commits_by_key 里的旧 deadline 会被下一会话复用，
+    // 与新首帧时刻相差分钟级（真机观测 165s 同步误差）。
     super::group::unregister_ctl(&peer_endpoint.0, &identity.display_name);
+    super::group::leave(&peer_endpoint.0, &identity.display_name);
     crate::web::set_session(false);
     outcome
 }

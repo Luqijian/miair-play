@@ -611,6 +611,16 @@ pub struct RaopSender {
     last_sync_at: Option<Instant>,
 }
 
+/// P13 真机教训（2026-11-28）：部分接收端（SteeBono/airplayreceiver 等严格
+/// 实现）把 `Active-Remote` 当必填头，缺它就抛
+/// `KeyNotFoundException: The given key 'Active-Remote'` 并直接断开，表现为
+/// 「连接建立但从不回 RTSP 响应」（实测 `http_read_line timeout` + CLOSE_WAIT）。
+/// 真实 iPhone 每条 RAOP 请求都带该头，所以这里对 `None` 兜底生成一个遥控器
+/// token（纯透传，shairport-sync 只当日志/元数据，无副作用）。
+fn fallback_active_remote(active_remote: Option<String>) -> Option<String> {
+    Some(active_remote.unwrap_or_else(|| format!("{:010}", rand::random::<u32>())))
+}
+
 impl RaopSender {
     /// 建立一条 classic RAOP 会话（TCP + 3 个 UDP socket + ANNOUNCE/SETUP/RECORD）。
     ///
@@ -716,6 +726,13 @@ impl RaopSender {
         // 5) 会话身份：session_id 用于 URL/SDP，client-instance 每个会话唯一。
         let session_id = format!("{:010}", rand::random::<u32>());
         let client_instance = format!("raop_{:016x}", rand::random::<u64>());
+        // P13 真机教训（2026-11-28）：部分接收端（SteeBono/airplayreceiver 等
+        // 严格实现）把 `Active-Remote` 当必填头，缺它就抛
+        // `KeyNotFoundException: The given key 'Active-Remote'` 并直接断开，
+        // 表现为「连接建立但从不回 RTSP 响应」。真实 iPhone 每条 RAOP 请求都
+        // 带该头，所以这里对 `None` 兜底生成一个遥控器 token（纯透传，
+        // shairport-sync 只当日志/元数据，无副作用）。
+        let active_remote = fallback_active_remote(active_remote);
 
         let mut sender = Self {
             host,
@@ -1407,6 +1424,27 @@ mod tests {
 
     fn fixed_time(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn active_remote_is_never_missing() {
+        // 显式给值：原样透传（不许改写用户的 token）。
+        assert_eq!(
+            fallback_active_remote(Some("42".to_string())),
+            Some("42".to_string())
+        );
+
+        // 未给值：兜底生成，且必须是 10 位十进制——严格接收端
+        // （SteeBono/airplayreceiver）缺该头会 KeyNotFoundException 直接断开，
+        // 空串同样会被判为「头存在但值非法」。
+        for _ in 0..32 {
+            let token = fallback_active_remote(None).expect("兜底后必须是 Some");
+            assert_eq!(token.len(), 10, "Active-Remote 应为 10 位十进制，实际 {token:?}");
+            assert!(
+                token.chars().all(|c| c.is_ascii_digit()),
+                "Active-Remote 只含数字，实际 {token:?}"
+            );
+        }
     }
 
     #[test]
