@@ -49,3 +49,16 @@
 ## 3. 结论
 
 P13 按规划范围交付并达到可验证的客观同步指标（两成员首帧差 51µs、单成员 0.8–1.6ms），组时间线/40B 校时/组广播/63 上限/多实例扇出全部落地；手机侧长期多成员组播作为已知限制记录，回滚路径=单设备模式。
+
+## 4. ⚠️ 真机复测修正（2026-11-28，见 `docs/plan/phase-p13-live-test-report.md`）
+
+> **本节推翻上面 §2.1/§3 的"持续出声/已交付"乐观判定。** 由 lead+leg-web/leg-tv/leg-server 三方客观复测，逐腿结论如下：
+
+- **P13A(ap2std)**：真机投送呈「卡在 connecting 永不点亮」或「仅推 ~60 ALAC 帧 / 172KB≈0.98s 即 TEARDOWN」两种异常；**未复现持续出声**。既有 §2.1 的"持续出声"证据实为 `-o stdout` 接收端上 `audio block` 计数增长，**非物理出声**（sp-ap2b 容器无 `/dev/snd`、无真实声卡、stdout 无人 drain，`player.c:1595 payload not freed`）。
+- **P13C(ap2std)**：`/api/settings` 显示 target=`ap2std://192.168.50.2:{{PASSWORD_i0zd9i8r}}` —— 端口为**未替换占位符**，配置层即坏；且三 AP2 腿共用同一 :7000 单接收端。
+- **P13B(classic)**：`.2:5001` **无监听**、sp-ap2b 内**无 classic 接收进程**（run.sh 只起 :7000），接收端缺失，必然无声。
+- **横塘的电视**：SHIELD(192.168.50.177) 无任何 AirPlay 端口(7000/5000/7100/47000 全无)；"电视"真身是 HAOS aircast 插件伪装，投送时 SHIELD `cast_core` 每秒 `Unable to determine which app to bind to` 死循环 → 转圈无限重试。
+- **AP2 断连僵尸刷屏根因**：`miaird/src/audio/ap2_std/output.rs:118-156` meta_tick 分支对传输层错误仅 `log::warn!` 吞掉不 break → 永久刷 Broken pipe。
+- **WebUI 假健康**：speakers.online=true / sessions=N / nowPlaying 进度 1.0 全为入站/控制通道口径，与出声无关；`airplayTargets.online:false` 与之矛盾。
+
+⇒ **P13 应从"已交付"降级为"未通过真机验收"**；修复优先级：①接收端接真实 ALSA sink ②output.rs 断连退出 ③补 classic :5001 接收端 ④修 TV aircast↔Cast 绑定 ⑤修 P13C 端口占位符并拆分多接收端 ⑥抓包闭合手机侧"连不上/1s即断"时序 ⑦修 WebUI 可观测性。完整证据见 `phase-p13-live-test-report.md`。

@@ -93,9 +93,21 @@ cd /e/Project/miair_play/webui && npm run build
   3. shairport 用 **`RTSP/1.0 200`** 回 `/pair-setup` → 解析器同时接受 HTTP/RTSP 状态行（`45ac651`）。
   - 容器 `miair-p12` 已重启（`MiAirPlay 0.3.0 就绪: 1 个实例`），**尚未重新投送验证**。
 
+### ❌ P13 多设备同步：真机验收未通过（2026-11-28 复测）
+
+> 代码层（组时间线/40B 校时/组广播/63 上限/多实例扇出）已落地，但**逐腿真机投放全部失败**，且 WebUI 指标全面误报。完整证据与复现见 **`docs/plan/phase-p13-live-test-report.md`**；既有 `phase-p13-record.md` §4 已加"真机复测修正"推翻其乐观判定。
+
+三方客观结论（lead + leg-web/leg-tv/leg-server）：
+- **P13A(ap2std)**：picker 转圈"连接中"永不点亮，或仅推 ~60 帧/172KB≈0.98s 即 WFD 会话结束；**未复现持续出声**。
+- **P13C(ap2std)**：`settings.target = ap2std://192.168.50.2:{{PASSWORD_i0zd9i8r}}`（端口为未替换占位符）；且与 P13A 共用单 :7000 接收端。
+- **P13B(classic)**：`.2:5001` 无监听、sp-ap2b 内无 classic 接收进程（run.sh 只起 :7000）→ 接收端缺失。
+- **横塘的电视**：SHIELD 无 AirPlay 端口，真身是 HAOS aircast 插件；投送时 SHIELD `cast_core` 每秒 `Unable to determine which app to bind to` 死循环。
+- **AP2 断连僵尸刷屏**：`miaird/src/audio/ap2_std/output.rs:118-156` meta 分支吞传输层错误不 break。
+- **WebUI 假健康**：speakers.online/sessions/nowPlaying 全入站口径；airplayTargets.online 与之矛盾。
+- 另：接收端 sp-ap2b 无 `/dev/snd`、`-o stdout` 无人 drain（`player.c:1595 payload not freed`）→ 测试环境本身无法真出声。
+
 ### ⬜ 未开始
 
-- P13 多设备同步（D3=是）：组时间线、多台虚拟设备同时投送、时钟对齐。
 - 遗留低优先：`docs/02-airplay-protocol.md` 的 TLV8 tag 表需同步修正为 `State=0x06/Error=0x07`。
 
 ### ⛔ 阻塞
@@ -111,6 +123,16 @@ cd /e/Project/miair_play/webui && npm run build
 5. [ ] **补 `docs/02-airplay-protocol.md` 的 TLV8 tag 修正** 并更新 `docs/plan/phase-p12-record.md`（失败链、修复、门禁表），提交 `P12: phase record`。
 6. [ ] **P13 设计稿**：多设备同步（组时间线/PTP 基准/多实例 8899 端口/WebUI 展示），写入 `docs/plan/p13-*.md`，用户确认后实施。
 7. [ ] **收尾**：`git push origin main`；`update_goal` 在 P12/P13 全绿后标 complete。
+
+## 4.1 P13 修复待办（真机复测暴露，按优先级；详见 `phase-p13-live-test-report.md` §6）
+
+1. [ ] **接收端接真实声卡**（阻断真声验证）：sp-ap2b 现 `-o stdout` 且容器无 `/dev/snd` → 改 `-o alsa`/`-o pulse` 并挂载宿主声卡，或换带 ALSA sink 的接收端；否则任何"无声"都不可判。
+2. [ ] **修 AP2 输出断连不死**：`miaird/src/audio/ap2_std/output.rs:118-156` meta_tick 分支对 `发送失败/Broken pipe/early eof/读取帧长度前缀失败` 应 `break` 走 teardown 或返回 Err（对照 `push_alac` 已 `return Err`）。
+3. [ ] **补 classic :5001 接收端**：sp-ap2b run.sh 仅起 :7000 AP2；需同时拉起 `shairport-sync -a P13BRecv -o <真实sink> -p 5001`（注意 nqptp 319/320 冲突）。
+4. [ ] **修 TV 腿 aircast↔SHIELD Cast 绑定**：SHIELD mediashell `Unable to determine which app to bind to`；需查 aircast cast 的 appId/contentId 与 SHIELD 已装接收 app 的匹配，或改用 SHIELD 原生 AirPlay app（需用户批准装）。
+5. [ ] **修 P13C 配置**：`MIAIR_INSTANCES` 中 P13C target 端口未替换占位符；且三 AP2 腿共用单 :7000，需拆成多接收端（每虚拟音箱各自端口/主机）。
+6. [ ] **闭合手机侧时序**：投送"卡连接 / 1s 即断（~99 PES/172KB）"，WFD 回连超时；抓包闭合 MiPlay/WFD 组注册与媒体腿生命周期。
+7. [ ] **修 WebUI 可观测性**：健康/online/sessions/nowPlaying 改为以"实际输出成功"为准（`mod.rs:243` vs `:291` 两口径统一；`output` 死亡要 `session_down` 降级）。
 
 ## 5. 关键决策与约束（勿推翻）
 
