@@ -289,6 +289,10 @@ pub fn setup_stream_body(shk: &[u8; 32], control_port: u16) -> Vec<u8> {
         ("ct".into(), Int(2)), // ALAC
         ("audioFormat".into(), Int(AUDIO_FORMAT_ALAC_44100_16_2)),
         ("audioMode".into(), Str("default".into())),
+        // shairport-sync 5.6.3 实测要求 `sr`（缺省时打日志
+        // "No sample rate (sr) property found in setup" 且 player 线程不跑）；
+        // pyatv airplayv2.py 同样始终带 sr:44100。
+        ("sr".into(), Int(CLOCK_RATE as i64)),
         ("shk".into(), Data(shk.to_vec())),
         ("spf".into(), Int(SPF as i64)),
         ("isMedia".into(), Bool(true)),

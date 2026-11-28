@@ -150,11 +150,14 @@ async fn handle_control(
         .to_string()
         .into_bytes();
     let (output_ctl, output_ctl_rx) = crate::audio::OutputCtl::new();
+    // P13：注册到组广播表（键=手机 IP 即组键，成员=虚拟音箱名），任一成员收到
+    // Pause/Resume 时由 group::broadcast_control 广播全组（协议 §8.3）。
+    super::group::register_ctl(&peer_endpoint.0, &identity.display_name, output_ctl.clone());
     let mut session = LegacyReceiverSession::new(
         challenge,
         0,
         Some(local),
-        Some(peer_endpoint),
+        Some(peer_endpoint.clone()),
         identity.device_id(),
         // deviceType 语义（电视端实测 2026-11-17）：手机按它决定 SetMediaInfo
         // 是否附带 mArt 封面位图与 mLrc 歌词——2=带屏设备（电视，实测收到位图
@@ -327,6 +330,8 @@ async fn handle_control(
     if let Some(handle) = wfd.take() {
         handle.abort();
     }
+    // P13：会话结束，从组广播表注销本成员。
+    super::group::unregister_ctl(&peer_endpoint.0, &identity.display_name);
     crate::web::set_session(false);
     outcome
 }

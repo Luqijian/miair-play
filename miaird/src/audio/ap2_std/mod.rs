@@ -20,6 +20,7 @@ pub mod orchestrator;
 pub mod output;
 pub mod pairing;
 pub mod plist;
+pub mod ptp;
 pub mod sender;
 pub mod srp6a;
 pub mod transport;

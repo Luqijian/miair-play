@@ -59,6 +59,8 @@ pub struct OrchestratedSession {
     control: EncryptedSession,
     _event: TcpStream, // 保活占位；event channel 保活后续接入
     audio_sock: UdpSocket,
+    /// AP2 PTP grandmaster（会话期运行，teardown 时停止）。
+    ptp_master: super::ptp::PtpMaster,
     audio: AudioStreamHolder,
     phase: Phase,
     session_id: String,
@@ -173,10 +175,30 @@ impl OrchestratedSession {
         let data_port = data_port.ok_or("[step7] 响应缺 dataPort（禁止硬编码，失败即止）")?;
         let audio_target = std::net::SocketAddr::new(addr.ip(), data_port);
 
+        // 步 8：PTP grandmaster（AP2 语义：发送端即 PTP 时钟）。
+        // shairport SETUP 时向 nqptp 发 `T <RTSP 对端 IP>`，nqptp 只接受
+        // 「源 IP = 该 IP 且源端口=目的端口 319/320」的 Announce/Sync/Follow_Up；
+        // 无时钟则接收端拿到音频包也不播放（静默丢弃）。
+        let local_ip = audio_sock
+            .local_addr()
+            .map_err(|e| format!("[step8] local_addr 失败: {e}"))?
+            .ip();
+        let ptp_master = super::ptp::PtpMaster::start(
+            match addr.ip() {
+                std::net::IpAddr::V4(v4) => v4,
+                other => return Err(format!("[step8] 非 IPv4 接收端地址: {other}")),
+            },
+            match local_ip {
+                std::net::IpAddr::V4(v4) => v4,
+                other => return Err(format!("[step8] 非 IPv4 本机地址: {other}")),
+            },
+        );
+
         Ok(Self {
             control,
             _event: event,
             audio_sock,
+            ptp_master,
             audio: AudioStreamHolder {
                 inner: sender::AudioStream::new(pairing.shk, 0x44415032),
                 remote: audio_target,
@@ -291,6 +313,7 @@ impl OrchestratedSession {
         let resp = self.control.send_request(&req).await?;
         require_200(&resp, "TEARDOWN")?;
         self.phase = Phase::Torndown;
+        self.ptp_master.stop(); // 停止 PTP master（先 TEARDOWN 再停钟）
         Ok(())
     }
 

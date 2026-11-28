@@ -211,6 +211,11 @@ impl LegacyReceiverSession {
                 if self.media_started {
                     self.output_ctl.pause();
                     log::info!("MiPlay Pause → 输出暂停（{:?}）", self.peer_endpoint);
+                    // P13 §8.3：Pause 是组广播命令族——同组其他成员（同手机 IP）
+                    // 一并暂停，否则手机只恢复一路时其余成员永远停在暂停态。
+                    if let Some((ip, _)) = self.peer_endpoint.as_ref() {
+                        super::group::broadcast_control(ip, true, None);
+                    }
                 } else {
                     log::info!("MiPlay Pause（媒体未开始，忽略）");
                 }
@@ -220,6 +225,10 @@ impl LegacyReceiverSession {
                 if self.media_started {
                     self.output_ctl.resume();
                     log::info!("MiPlay Resume → 输出恢复（{:?}）", self.peer_endpoint);
+                    // P13 §8.3：Resume 同样组广播（真机验证手机只恢复一路会话）。
+                    if let Some((ip, _)) = self.peer_endpoint.as_ref() {
+                        super::group::broadcast_control(ip, false, None);
+                    }
                 } else {
                     log::info!("MiPlay Resume（媒体未开始，忽略）");
                 }

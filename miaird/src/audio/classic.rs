@@ -184,7 +184,15 @@ pub async fn run_classic_output(
             chunk = pcm_rx.recv() => {
                 let Some(chunk) = chunk else { break };
                 if paused {
-                    // 暂停期间丢弃新 PCM，保持队列干净；恢复后自然从新数据继续。
+                    // P13 真机教训（2026-11-28）：暂停期间丢弃 PCM 会让 raop_play
+                    // 因 ~10s 无数据自行退出（stderr EOF），恢复后写 stdin 必然
+                    // BrokenPipe。改为写等长静音保活：接收端听到的就是静音，
+                    // 会话与编码器状态都保持，恢复时无缝接续真实 PCM。
+                    let silence = vec![0u8; chunk.len()];
+                    if let Err(e) = stdin.write_all(&silence).await {
+                        log::warn!("raop_play 静音保活写入失败（子进程可能已退出）: {e}");
+                        break;
+                    }
                     continue;
                 }
                 let pcm = resampler.feed(&chunk);

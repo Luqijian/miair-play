@@ -246,6 +246,65 @@ fn lock() -> std::sync::MutexGuard<'static, BTreeMap<String, GroupState>> {
     groups().lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 组内成员的输出控制通道注册表：Pause/Resume 是唯一组广播命令族（协议 §8.3）。
+/// 手机只对「恢复播放的那一路」会话发 Resume（真机 2026-11-28 验证），同一组的
+/// 其他成员会永远停在暂停态——所以任一成员收到 Pause/Resume 都必须广播全组。
+fn ctls() -> &'static Mutex<BTreeMap<(String, String), crate::audio::OutputCtl>> {
+    static CTLS: OnceLock<Mutex<BTreeMap<(String, String), crate::audio::OutputCtl>>> =
+        OnceLock::new();
+    CTLS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// 会话建立时注册本成员的输出控制通道（tcp.rs 调用）。
+pub fn register_ctl(key: &str, member: &str, ctl: crate::audio::OutputCtl) {
+    ctls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((key.to_string(), member.to_string()), ctl);
+}
+
+/// 会话结束时注销（防止陈旧通道把停止指令发给已退出的任务）。
+pub fn unregister_ctl(key: &str, member: &str) {
+    ctls()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(key.to_string(), member.to_string()));
+}
+
+/// 组广播 Pause/Resume：把控制落到同组**所有已注册成员**的输出通道。
+/// 返回广播到的成员数；同时递增组代次（§8.3 generation++）。
+pub fn broadcast_control(key: &str, paused: bool, origin: Option<&str>) -> usize {
+    let kind = if paused {
+        CommitKind::Initial
+    } else {
+        CommitKind::GroupResume
+    };
+    let generation = bump_generation(key, kind);
+    let map = ctls().lock().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0usize;
+    for ((k, member), ctl) in map.iter() {
+        if k != key {
+            continue;
+        }
+        if let Some(origin) = origin {
+            if member == origin {
+                continue; // 发起者已自行调用过，避免重复
+            }
+        }
+        if paused {
+            ctl.pause();
+        } else {
+            ctl.resume();
+        }
+        n += 1;
+        log::info!(
+            "P13 组控制广播: {} → 成员 {member}（组 {key}，代次 {generation}）",
+            if paused { "PAUSE" } else { "RESUME" }
+        );
+    }
+    n
+}
+
 /// 计算播放截止时刻：`at_us + clamp(value_us, 0, MAX_LEAD_US)`。
 pub fn deadline_from(at_us: i64, value_us: i64) -> i64 {
     at_us + value_us.clamp(0, MAX_LEAD_US)
