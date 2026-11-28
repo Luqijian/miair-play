@@ -186,35 +186,11 @@ pub async fn run_classic_output(
                 }
                 // classic/raop_play 固定 -v 80，暂不支持手机音量同步（S1-05 D2b）。
             }
-            chunk = pcm_rx.recv() => {
-                let Some(chunk) = chunk else { break };
-                if paused {
-                    // P13 真机教训（2026-11-28）：暂停期间丢弃 PCM 会让 raop_play
-                    // 因 ~10s 无数据自行退出（stderr EOF），恢复后写 stdin 必然
-                    // BrokenPipe。改为写等长静音保活：接收端听到的就是静音，
-                    // 会话与编码器状态都保持，恢复时无缝接续真实 PCM。
-                    let silence = vec![0u8; chunk.len()];
-                    if let Err(e) = stdin.write_all(&silence).await {
-                        log::warn!("raop_play 静音保活写入失败（子进程可能已退出）: {e}");
-                        break;
-                    }
-                    continue;
-                }
-                let pcm = resampler.feed(&chunk);
-                if pcm.is_empty() {
-                    continue;
-                }
-                if let Err(e) = stdin.write_all(&pcm).await {
-                    log::warn!("raop_play 写入失败（子进程可能已退出）: {e}");
-                    break;
-                }
-                sent_bytes += pcm.len() as u64;
-                crate::web::note_output_activity();
-                if first {
-                    first = false;
-                    log::info!("classic RAOP 首个 PCM 块已推送 ({}B @44.1k)", pcm.len());
-                }
-            }
+            // 元数据 tick 必须排在 pcm_rx 之前：select! 是 `biased`（按声明顺序
+            // 轮询并取第一个就绪分支），而 PCM 每 ~8ms 就到一块、`pcm_rx` 几乎
+            // 每轮都就绪。把 tick 放在 pcm_rx 之后会让它被无限饿死——真机表现为
+            // 建连瞬间发过一两条 DAAP/ART/PROGRESS，之后切歌、进度、封面全部
+            // 停在首曲（2026-11-29 实测：CSeq=4~8 后 6 分钟零元数据）。
             _ = meta_tick.tick() => {
                 let Some(info) = crate::web::media_info() else { continue };
                 if !info.is_meaningful() {
@@ -250,6 +226,35 @@ pub async fn run_classic_output(
                     last_daap = None;
                     last_art = 0;
                     last_progress = None;
+                }
+            }
+            chunk = pcm_rx.recv() => {
+                let Some(chunk) = chunk else { break };
+                if paused {
+                    // P13 真机教训（2026-11-28）：暂停期间丢弃 PCM 会让 raop_play
+                    // 因 ~10s 无数据自行退出（stderr EOF），恢复后写 stdin 必然
+                    // BrokenPipe。改为写等长静音保活：接收端听到的就是静音，
+                    // 会话与编码器状态都保持，恢复时无缝接续真实 PCM。
+                    let silence = vec![0u8; chunk.len()];
+                    if let Err(e) = stdin.write_all(&silence).await {
+                        log::warn!("raop_play 静音保活写入失败（子进程可能已退出）: {e}");
+                        break;
+                    }
+                    continue;
+                }
+                let pcm = resampler.feed(&chunk);
+                if pcm.is_empty() {
+                    continue;
+                }
+                if let Err(e) = stdin.write_all(&pcm).await {
+                    log::warn!("raop_play 写入失败（子进程可能已退出）: {e}");
+                    break;
+                }
+                sent_bytes += pcm.len() as u64;
+                crate::web::note_output_activity();
+                if first {
+                    first = false;
+                    log::info!("classic RAOP 首个 PCM 块已推送 ({}B @44.1k)", pcm.len());
                 }
             }
         }
@@ -376,26 +381,11 @@ async fn run_native_classic(
                     }
                 }
             }
-            chunk = pcm_rx.recv() => {
-                let Some(chunk) = chunk else { break };
-                if paused {
-                    continue;
-                }
-                pending.extend_from_slice(&resampler.feed(&chunk));
-                while pending.len() >= NATIVE_FRAME_BYTES {
-                    let frame: Vec<u8> = pending.drain(..NATIVE_FRAME_BYTES).collect();
-                    if let Err(e) = sender.write_frames(&frame).await {
-                        log::warn!("原生 RAOP 写帧失败: {e}");
-                        return Err(format!("原生 RAOP 写帧失败: {e}"));
-                    }
-                    crate::web::note_output_activity();
-                    sent_frames += 1;
-                    if first {
-                        first = false;
-                        log::info!("classic RAOP 原生首个 PCM 帧已推送（{} 帧累计）", sent_frames);
-                    }
-                }
-            }
+            // 元数据 tick 必须排在 chunk 分支之前：select! 是 `biased`（按声明
+            // 顺序轮询并取第一个就绪分支），PCM 每 ~8ms 一块会让 `chunk` 几乎
+            // 每轮都就绪，排在它后面的 tick 被无限饿死。真机表现（2026-11-29）：
+            // 建连瞬间发过 DAAP/ART/PROGRESS（CSeq=4~8），之后切歌、进度、封面
+            // 全部停在首曲，接收端面板 Track Info 不再更新。
             _ = meta_tick.tick() => {
                 let Some(info) = crate::web::media_info() else { continue };
                 if !info.is_meaningful() {
@@ -410,6 +400,13 @@ async fn run_native_classic(
                     {
                         log::warn!("原生 RAOP 元数据下发失败: {e}");
                     } else {
+                        log::info!(
+                            "原生 RAOP 元数据已更新: {} / {} / {}（{} ms）",
+                            info.title,
+                            info.artist,
+                            info.album,
+                            dur_ms
+                        );
                         last_meta = Some(key);
                     }
                 }
@@ -428,6 +425,26 @@ async fn run_native_classic(
                         + info.updated.map(|t| t.elapsed().as_millis()).unwrap_or(0);
                     if let Err(e) = sender.set_progress(0, pos_ms as u64, dur_ms).await {
                         log::warn!("原生 RAOP 进度下发失败: {e}");
+                    }
+                }
+            }
+            chunk = pcm_rx.recv() => {
+                let Some(chunk) = chunk else { break };
+                if paused {
+                    continue;
+                }
+                pending.extend_from_slice(&resampler.feed(&chunk));
+                while pending.len() >= NATIVE_FRAME_BYTES {
+                    let frame: Vec<u8> = pending.drain(..NATIVE_FRAME_BYTES).collect();
+                    if let Err(e) = sender.write_frames(&frame).await {
+                        log::warn!("原生 RAOP 写帧失败: {e}");
+                        return Err(format!("原生 RAOP 写帧失败: {e}"));
+                    }
+                    crate::web::note_output_activity();
+                    sent_frames += 1;
+                    if first {
+                        first = false;
+                        log::info!("classic RAOP 原生首个 PCM 帧已推送（{} 帧累计）", sent_frames);
                     }
                 }
             }

@@ -131,7 +131,13 @@ cd /e/Project/miair_play/webui && npm run build
 1. [x] **接收端接真实声卡**（阻断真声验证）：sp-ap2b 改 `-o alsa -- -d null`（ALSA null 后端实时 drain，替代 `-o stdout` 无 drain 堆积）。主机无物理声卡，`/dev/snd` 仅 timer；物理出声需真硬件，但 PCM 实时消费已客观验证（audio block 持续递增 ~262 块/秒）。
 2. [x] **修 AP2 输出断连不死**：`output.rs` 加 `is_fatal_transport_error()`，meta_tick 三处 Err 分支命中传输层错误即 `break 'main` 走 teardown；orchestrator `teardown` 无论成败都 `ptp_master.stop()`。真机"下发失败"僵尸刷屏计数归零。
 3. [x] **补 classic :5001 接收端**：新增 `sp-classic`（`--service-type=classic -a P13BRecv -o alsa -p 5001 -- -d null`），netstat 确认 :5001 监听；P13B `raop_play connected to .2:5001`，`alsa: write` 1715 次/8s。
-4. [ ] **修 TV 腿 aircast↔SHIELD Cast 绑定**（第三方阻塞，未修）：SHIELD mediashell `Unable to determine which app to bind to` 死循环。根因在 HAOS aircast 插件发的 Cast appId/contentId 与 SHIELD 已装接收 app 不匹配；非本项目代码可修。可选路径：改用 SHIELD 原生 AirPlay app（需用户批准装）或调整 aircast 配置——待用户决策。
+4. [ ] **修 TV 腿 aircast↔SHIELD Cast 绑定**（第三方阻塞，仍未通，但已排除一条错误路径）：SHIELD mediashell `Unable to determine which app to bind to` 死循环。根因在 HAOS aircast 插件发的 Cast appId/contentId 与 SHIELD 已装接收 app 不匹配；非本项目代码可修。
+   - **2026-11-28 晚已实测排除"SHIELD 装原生 AirPlay app"这条路**：装 `io.github.jqssun.airplay` v0.0.36（pid 13944，mDNS 广播 `9A0C4E3447DD@SHIELD-AirPlay`，`:7000` 监听）后逐条探针，结论是**该 app 协议层不可用**：
+     - `OPTIONS *` → `Public: SETUP, RECORD, FLUSH, TEARDOWN, OPTIONS, GET_PARAMETER, SET_PARAMETER`（**无 ANNOUNCE**）；`ANNOUNCE`（完整 ALAC SDP）→ `RTSP/1.0 501 Not Implemented` → classic RAOP 不可能。
+     - `POST /pair-setup` 用 HTTP 语法一律 `404`；改用 RTSP 语法则 `200` 但 **body 0 字节**（假 200，不回 M2）；app logcat 自证 `E AirPlayNative: Invalid pair-setup data` → HAP transient 配对不可能。
+     - 跳过配对直接明文 `SETUP#1` → `200` 但 body `{}`（无 eventPort）；`SETUP#2` → `200` 但 `{'streams':[{'dataPort': 0, 'controlPort': 0, 'type': 96}]}`；logcat 逐字 `E/AirPlayNative: RAOP not initialized at SETUP, playing will fail!`。
+     - 对照组证明探针本身无误：同一脚本对 shairport-sync `sp-ap2b` 得到标准 M2（409B TLV8）与完整 `/info` plist。
+   - 剩余可选路径：换 SHIELD 上其他接收端实现、或走 mirroring/Cast（不在 D4 范围外但需用户决策）；**不要再在 jqssun app 上花时间**。
 5. [x] **修 P13C 配置**：`MIAIR_INSTANCES` P13C 端口占位符→`:7001`；新增独立接收端 `sp-ap2c`（`ENABLE_NQPTP=0` 复用共享 nqptp shm，avahi 独立）。P13C 隔离投放成功持续 12s+。遗留：多成员组切换时 deadline 复用旧组提交致 165s 同步误差（`group.rs:444-465`），属组调度边界，另案跟进。
 6. [x] **闭合手机侧时序**：`wfd.rs` connect 超时 5s→12s（消除偶发回连超时）；P13A 真机持续投放 40s+，`audio block` 计数持续增长，未再 1s 即断。音量根因（手机全程不发 SetVolume）以建连即下发 100% 满音量基线修复。
 7. [x] **修 WebUI 可观测性**：health/online/nowPlaying 改为以真实输出为准（新增 `outputAlive`/`lastOutputSecondsAgo`/`playing`/`controlSessions`）；`OutputGuard` + `note_output_activity()` 覆盖 AP2/原生 classic/**classic 子进程三条路径**；`set_session(false)` 会话归零时 `reset_outputs()` 兜底强制清零，修复 guard 迟到 Drop 导致的 outputAlive 泄漏。真机：投送中 `ok=true/sessions=1/outputAlive=1`，切回本机 3s 内 `outputAlive=0`。
@@ -144,6 +150,20 @@ cd /e/Project/miair_play/webui && npm run build
 - **接收端部署**：`sp-ap2b`(:7000, ENable_NQPTP=1)、`sp-ap2c`(:7001, `ENABLE_NQPTP=0` 共享 `/tmp/nqptp-shared:/dev/shm`)、`sp-classic`(:5001) 均 `-o alsa -- -d null`。
 - **真机复测**（手机 b9106c1 / 1080×2340）：P13A 持续 40s+（audio block 3356 递增）、P13B classic 真推流、音量满档（`Output Level 0.00 dB`，修复前 -54.89 dB）、切回本机 outputAlive 3s 内归零、僵尸刷屏 0。
 - **遗留**：①第 4 项 TV 腿第三方阻塞（待用户决策）；②P13C 多成员组 165s 同步误差（`group.rs` deadline 复用，另案）；③物理出声需真声卡（当前 ALSA null 仅证明 PCM 被实时 drain）。
+
+## 4.3 classic RAOP `et=1` 加密落地 + 物理音响真声验证通过（2026-11-29）
+
+> 回应 m02458「任何修改前先想清楚是在真做 AirPlay→MiPlay 适配，还是在糊弄事完成当前环境投放任务」：补 `et=1` 加密属 **D2a/P11 既定范围**（`docs/plan/architecture-review-and-refactor-plan.md:477` 明列 "RTSP/SDP/AES-CBC/RSA-OAEP"），是补完既有决策；**未改任何第三方接收端源码**。
+
+- **缺口**：`raop.rs` 只发明文 ALAC（et=0）。严格实现的接收端在 SETUP 阶段 `m_AES.Open()` 失败即 `503`（Shairport4w `HairTunes.cpp:183-193`），与 `docs/02-airplay-protocol.md:483/:486` 的 et=1 规格不符。
+- **新增 `miaird/src/audio/raop_crypto.rs`（286 行）**：`vendor/crates/` 无 `rsa`/`cbc`（`.cargo/config.toml` 强制离线 vendored），故用 `num_bigint::BigUint`+`sha1` 手写 RSA-OAEP-SHA1（MGF1，EM=0x00||maskedSeed||maskedDB，`modpow` 后左补零到 256B）；`aes128_cbc_encrypt`/`encrypt_audio_payload` 固定 IV、逐块 XOR 前密文、**只加密 `len/16*16`，尾块 <16B 明文**（与 libraop `raop_client.c:315-343`、Shairport4w `HairTunes.cpp:120-135` 的 `len & ~0xf` 完全一致）；`AIRPORT_MODULUS_HEX` 为 AirPort Express 公开标准 RSA-2048（与 libraop `char n[]`、Shairport4w 内置私钥 modulus 逐字节相同）。
+- **`raop.rs` 接线**：`RaopEncryption{rsaaeskey,iv,key}` + `generate()`（每会话重新随机）；`build_sdp` 增 `encryption: Option<&RaopEncryption>` 在 `a=fmtp:96` 与 `a=control:` 之间插入 `a=rsaaeskey:`/`a=aesiv:`（base64 去 `=`）；`write_frames` 在 `alac_uncompressed_frame` 之后、写 RTP 包之前加密 payload（12B RTP 头明文）；开关 `MIAIR_RAOP_ENCRYPT=1`（与 `classic.rs` 子进程路径同一变量），**默认关闭走明文**，et=0 接收端不受影响。
+- **验证**：`cargo test --features ap2_std --lib` → **144 passed / 0 failed**（新增 8 个）。OAEP 双向交叉验证：用 Shairport4w 内置私钥 CRT 解密 Rust 测试密文得原文 AES key；Python 独立实现加密同一 key 亦被还原。
+- **镜像/部署**：`46e8c6bc7c9f`，容器 `miair-p12` env 增 `MIAIR_RAOP_ENCRYPT=1`；P13C target = `classic://192.168.50.10:5000`（Windows 本机 Shairport4w）。
+- **真机端到端（决定性通过）**：ANNOUNCE(200)/SETUP(200, `session=DEADBEEF`, server_port/control_port/timing_port 全给)/RECORD(200) 全通；音频持续推送 **23284800 帧 ≈ 8.8 分钟**；组同步误差 **1266 µs**（修复前 165 s）。
+- **真声客观验证**：`IAudioMeterInformation` 采样 DELL U2723QX（NVIDIA HDA，本机唯一 ACTIVE 真实输出）端点峰值 **0.999869 / 0.727 / 0.688 / 0.694 / 0.43 / 0.15 / 0.51 / 0.53**，随音乐起伏。对照实验（播 440Hz 正弦 WAV）峰值 ~0.80，证明该表可信；播放暂停时恒 0（此前误判"接收端不渲染"即因媒体卡处于暂停态）。
+- **提交**：`ce11bc3`（5 files, 427+/9-）。
+- **遗留**：本机无独立物理音响，能出声的只有 ①DELL U2723QX 显示器内建音箱（ACTIVE）②Steam Streaming 虚拟设备；名为 `Mi TV` 的 NVIDIA HDMI 端点未连接。TV 腿仍见 §4.1 第 4 项。
 
 ## 5. 关键决策与约束（勿推翻）
 
