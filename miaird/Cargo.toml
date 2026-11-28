@@ -23,6 +23,8 @@ hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
 md-5 = "0.10"
+# PTP grandmaster（ap2_std ptp.rs raw socket 回退，仅 Linux）需要
+libc = "0.2"
 base64 = "0.22"
 uuid = { version = "1", features = ["v5"] }
 rand = "0.8"

@@ -864,6 +864,7 @@ dependencies = [
  "hmac",
  "image-webp",
  "jpeg-encoder",
+ "libc",
  "log",
  "md-5",
  "num-bigint",

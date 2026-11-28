@@ -36,9 +36,12 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rand::Rng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
+
+use super::raop_crypto;
 
 // ===========================================================================
 // 常量
@@ -317,12 +320,22 @@ pub fn build_timing_reply(req: &[u8], now: SystemTime) -> Option<[u8; 32]> {
 // SDP
 // ===========================================================================
 
-/// 构造 ANNOUNCE 的 SDP body（只做 ALAC 明文，不加密）。
+/// 构造 ANNOUNCE 的 SDP body。
 ///
 /// `local_ip` 是本机在到达接收端那条链路上的地址（由 UDP connect 反查，
 /// 或调用方显式指定）；SDP 的 `c=` 行决定接收端往哪发 timing 请求。
-fn build_sdp(session_id: &str, local_ip: &str, host: &str, port: u16) -> String {
-    format!(
+///
+/// `encryption` 为 `Some` 时插入 AP1 标准的加密两行（`a=rsaaeskey` /
+/// `a=aesiv`），此时接收端按 `et=1` 解密音频载荷；为 `None` 时保持明文
+/// ALAC（`et=0`，兼容只接受明文的私有接收端）。
+fn build_sdp(
+    session_id: &str,
+    local_ip: &str,
+    host: &str,
+    port: u16,
+    encryption: Option<&RaopEncryption>,
+) -> String {
+    let mut sdp = format!(
         "v=0\r\n\
          o=iTunes {session_id} 0 IN IP4 {local_ip}\r\n\
          s=iTunes\r\n\
@@ -330,9 +343,22 @@ fn build_sdp(session_id: &str, local_ip: &str, host: &str, port: u16) -> String 
          t=0 0\r\n\
          m=audio 0 RTP/AVP 96\r\n\
          a=rtpmap:96 AppleLossless\r\n\
-         a=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\r\n\
-         a=control:rtsp://{host}:{port}/stream\r\n"
-    )
+         a=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\r\n"
+    );
+    if let Some(encryption) = encryption {
+        // 顺序与真实 iTunes / libraop 一致：rsaaeskey 在前，aesiv 在后，
+        // 都在 a=control 之前；两处 base64 都必须去掉 `=` 填充。
+        sdp.push_str(&format!(
+            "a=rsaaeskey:{}\r\n",
+            raop_crypto::base64_no_pad(&encryption.rsaaeskey)
+        ));
+        sdp.push_str(&format!(
+            "a=aesiv:{}\r\n",
+            raop_crypto::base64_no_pad(&encryption.iv)
+        ));
+    }
+    sdp.push_str(&format!("a=control:rtsp://{host}:{port}/stream\r\n"));
+    sdp
 }
 
 // ===========================================================================
@@ -564,6 +590,22 @@ pub struct RaopOptions {
     pub active_remote: Option<String>,
 }
 
+/// classic RAOP 的 `et=1` 音频加密参数（AP1 标准：RSA-OAEP 封 AES 密钥）。
+///
+/// `rsaaeskey` 是 16 字节 AES-128 密钥用接收端 RSA 公钥做 RSA-OAEP(SHA-1)
+/// 后的 256 字节密文（SDP 里 base64 去填充）；`iv` 是每包 reset 的 CBC IV。
+/// 二者都由 `announce()` 在每次会话开始时重新生成——真实 iTunes/iPhone
+/// 也是每个会话一条新密钥。
+#[derive(Clone)]
+struct RaopEncryption {
+    /// RSA-OAEP 封装后的 AES-128 密钥（256 字节，SDP `a=rsaaeskey`）。
+    rsaaeskey: [u8; raop_crypto::RSA_KEY_BYTES],
+    /// AES-128-CBC 的 IV（16 字节，SDP `a=aesiv`）。
+    iv: [u8; raop_crypto::AES_BLOCK_BYTES],
+    /// 明文 AES-128 密钥（只用于逐包加密载荷，不写到 SDP）。
+    key: [u8; raop_crypto::AES_BLOCK_BYTES],
+}
+
 /// classic RAOP 发送端：一次连接 = 一条 RTSP 会话 + 3 个 UDP socket。
 ///
 /// 生命周期：`connect()` 完成 ANNOUNCE/SETUP/RECORD 后返回；之后可反复
@@ -578,6 +620,8 @@ pub struct RaopSender {
     client_instance: String,
     dacp_id: Option<String>,
     active_remote: Option<String>,
+    /// `et=1` 音频加密参数；`None` 表示明文 ALAC（`et=0`）。
+    encryption: Option<RaopEncryption>,
 
     // ---- RTSP 通道 ----
     tcp: TcpStream,
@@ -619,6 +663,37 @@ pub struct RaopSender {
 /// token（纯透传，shairport-sync 只当日志/元数据，无副作用）。
 fn fallback_active_remote(active_remote: Option<String>) -> Option<String> {
     Some(active_remote.unwrap_or_else(|| format!("{:010}", rand::random::<u32>())))
+}
+
+/// 是否启用 `et=1` 音频加密（环境变量 `MIAIR_RAOP_ENCRYPT=1`）。
+///
+/// 与 `classic.rs` 里 `raop_play` 子进程路径读同一个变量，保证两条实现
+/// 的开关语义一致（子进程路径把它翻译成 `-e -u` 参数）。
+fn raop_encryption_enabled() -> bool {
+    std::env::var("MIAIR_RAOP_ENCRYPT").as_deref() == Ok("1")
+}
+
+impl RaopEncryption {
+    /// 为一条新会话生成加密参数：随机 AES-128 密钥 + 随机 IV，密钥用
+    /// AirPort Express 公开标准公钥做 RSA-OAEP(SHA-1) 封装。
+    fn generate() -> Self {
+        let mut key = [0u8; raop_crypto::AES_BLOCK_BYTES];
+        let mut iv = [0u8; raop_crypto::AES_BLOCK_BYTES];
+        rand::thread_rng().fill(&mut key[..]);
+        rand::thread_rng().fill(&mut iv[..]);
+        let rsaaeskey = raop_crypto::rsa_oaep_sha1_encrypt(&key);
+        Self {
+            rsaaeskey,
+            iv,
+            key,
+        }
+    }
+
+    /// 按 RAOP 语义加密一个 RTP 载荷：12 字节 RTP 头不动，只加密载荷的
+    /// 16 字节整块部分，尾部（1412 % 16 = 4 字节）保持明文。
+    fn encrypt_payload(&self, payload: &mut [u8]) {
+        raop_crypto::encrypt_audio_payload(&self.key, &self.iv, payload);
+    }
 }
 
 impl RaopSender {
@@ -734,6 +809,18 @@ impl RaopSender {
         // shairport-sync 只当日志/元数据，无副作用）。
         let active_remote = fallback_active_remote(active_remote);
 
+        // `et=1` 音频加密（D2a 范围内）：真实 AirPlay 1 设备（AirPort Express、
+        // Apple TV 1/2、shairport-sync 默认 `ek=1`）只接受 RSA/AES 加密流。
+        // 开关走环境变量而不是 `RaopOptions` 字段，理由：`RaopOptions` 有 4 处
+        // 构造点（classic.rs / 本文件测试 / tests/raop_proto.rs ×2），加字段会
+        // 让纯测试代码被迫关心加密；且加密与否是「部署环境能力」而非「单次
+        // 会话参数」，与 `MIAIR_CLASSIC_NATIVE` 同级。
+        let encryption = if raop_encryption_enabled() {
+            Some(RaopEncryption::generate())
+        } else {
+            None
+        };
+
         let mut sender = Self {
             host,
             port,
@@ -742,6 +829,7 @@ impl RaopSender {
             client_instance,
             dacp_id,
             active_remote,
+            encryption,
             tcp,
             read_buf: Vec::with_capacity(4096),
             cseq: 1,
@@ -925,13 +1013,17 @@ impl RaopSender {
 
     // ---------------- 握手三步 ----------------
 
-    /// ANNOUNCE：把 SDP 编码能力告知接收端（明文 ALAC，不含 rsaaeskey/aesiv）。
+    /// ANNOUNCE：把 SDP 编码能力告知接收端。
+    ///
+    /// 明文 ALAC（`et=0`）时 SDP 只有编码能力；`MIAIR_RAOP_ENCRYPT=1` 时额外
+    /// 带 `a=rsaaeskey` / `a=aesiv`，接收端据此按 `et=1` 解密后续音频载荷。
     async fn announce(&mut self) -> io::Result<()> {
         let sdp = build_sdp(
             &self.session_id,
             &self.local_ip.to_string(),
             &self.host,
             self.port,
+            self.encryption.as_ref(),
         );
         log::debug!("classic RAOP ANNOUNCE SDP:\n{sdp}");
         let url = format!("rtsp://{}:{}/{}", self.host, self.port, self.session_id);
@@ -1115,7 +1207,12 @@ impl RaopSender {
             }
 
             self.fill_pcm_frame(chunk);
-            let payload = alac_uncompressed_frame(&self.pcm_frame);
+            let mut payload = alac_uncompressed_frame(&self.pcm_frame);
+            // `et=1`：只加密载荷（RTP 头 12 字节保持明文），每包从 `a=aesiv`
+            // 重新开始 CBC，尾部不足 16 字节的部分留明文（libraop 同款语义）。
+            if let Some(encryption) = &self.encryption {
+                encryption.encrypt_payload(&mut payload);
+            }
             let mut packet = [0u8; RTP_AUDIO_PACKET_BYTES];
             packet[0] = 0x80; // V=2
             packet[1] = RTP_AUDIO_TYPE
@@ -1605,7 +1702,7 @@ mod tests {
 
     #[test]
     fn sdp_contains_expected_lines() {
-        let sdp = build_sdp("0012345678", "192.168.1.10", "10.0.0.2", 5000);
+        let sdp = build_sdp("0012345678", "192.168.1.10", "10.0.0.2", 5000, None);
         for expected in [
             "v=0\r\n",
             "o=iTunes 0012345678 0 IN IP4 192.168.1.10\r\n",
@@ -1622,6 +1719,37 @@ mod tests {
         // SDP 必须全 CRLF 结尾（接收端按行解析）。
         assert!(sdp.ends_with("\r\n"));
         assert!(!sdp.contains("\n\n"), "不允许出现空行");
+        // 明文路径不得出现加密行（否则接收端会按 et=1 解密而拿到乱码）。
+        assert!(!sdp.contains("a=rsaaeskey:"));
+        assert!(!sdp.contains("a=aesiv:"));
+    }
+
+    /// `et=1` 时 SDP 必须带 `a=rsaaeskey` / `a=aesiv`，且都在 `a=control` 之前、
+    /// 值都不含 base64 填充 `=`。
+    #[test]
+    fn sdp_contains_encryption_lines_when_enabled() {
+        let encryption = RaopEncryption::generate();
+        let sdp = build_sdp(
+            "0012345678",
+            "192.168.1.10",
+            "10.0.0.2",
+            5000,
+            Some(&encryption),
+        );
+        let key_line = format!(
+            "a=rsaaeskey:{}\r\n",
+            raop_crypto::base64_no_pad(&encryption.rsaaeskey)
+        );
+        let iv_line = format!("a=aesiv:{}\r\n", raop_crypto::base64_no_pad(&encryption.iv));
+        assert!(sdp.contains(&key_line), "缺少 rsaaeskey 行");
+        assert!(sdp.contains(&iv_line), "缺少 aesiv 行");
+        assert!(!sdp.contains("a=rsaaeskey:="), "rsaaeskey 不得带填充");
+        // 加密行必须在 a=control 之前（与真实 iTunes 的 SDP 行序一致）。
+        let key_at = sdp.find("a=rsaaeskey:").expect("有 rsaaeskey");
+        let iv_at = sdp.find("a=aesiv:").expect("有 aesiv");
+        let control_at = sdp.find("a=control:").expect("有 control");
+        assert!(key_at < iv_at, "rsaaeskey 应在 aesiv 之前");
+        assert!(iv_at < control_at, "加密行应在 a=control 之前");
     }
 
     #[test]

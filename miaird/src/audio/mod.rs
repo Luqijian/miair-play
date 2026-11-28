@@ -35,6 +35,7 @@ mod ap2;
 pub mod ap2_std;
 mod classic;
 pub mod raop;
+mod raop_crypto;
 
 pub use ap2::{probe_ap2, run_ap2_output, Ap2Sender};
 pub use classic::run_classic_output;
