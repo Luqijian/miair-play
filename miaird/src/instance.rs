@@ -96,6 +96,8 @@ struct RunningInstance {
     config: InstanceConfig,
     lyra: LyraMptServer,
     lan: Lan5355Responder,
+    /// P13 DACP 远程控制服务端（接收端面板 Play/Pause 按钮 → 本地输出）。
+    dacp: crate::dacp::DacpServer,
     /// P10：取消任务集合 + joins（见 `InstanceCtx`）。
     ctx: InstanceCtx,
 }
@@ -251,6 +253,20 @@ impl Manager {
             }
         };
         lan.spawn();
+        // P13 DACP：接收端（Shairport4w 等）面板 Play/Pause 按钮通过
+        // _dacp._tcp + /ctrl-int/1/<cmd> 控制播放。端口 = 实例控制端口 + 600
+        // （8899/8900/8901 → 9499/9500/9501，彼此不冲突）；ID 由 device_id 派生。
+        let dacp_port = config.port.saturating_add(600);
+        let dacp = match crate::dacp::DacpServer::start(identity.clone(), dacp_port).await {
+            Ok(d) => d,
+            Err(msg) => {
+                let _ = lyra.stop().await;
+                let _ = lan.stop().await;
+                return Err(msg);
+            }
+        };
+        // mDNS `_dacp._tcp` 通告与查询响应由 lyra 的 5353 收发循环统一承担
+        // （复用同一 socket，避免 SO_REUSEPORT 抢包）。
         let tcp_res = MiplayTcpReceiver::start(
             identity.clone(),
             config.port,
@@ -262,6 +278,8 @@ impl Manager {
             Err(_) => {
                 let _ = lyra.stop().await;
                 let _ = lan.stop().await;
+                let mut dacp = dacp;
+                dacp.stop().await;
                 return Err("MiPlay TCP 启动失败".into());
             }
         };
@@ -303,7 +321,7 @@ impl Manager {
         );
         self.instances.lock().map_err(|_| "实例表锁损坏")?.insert(
             config.address.clone(),
-            RunningInstance { config, lyra, lan, ctx },
+            RunningInstance { config, lyra, lan, dacp, ctx },
         );
         Ok(())
     }
@@ -317,6 +335,7 @@ impl Manager {
         let Some(mut running) = removed else { return };
         let _ = running.lyra.stop().await;
         let _ = running.lan.stop().await;
+        running.dacp.stop().await;
         // P10：ctx.cancel() = joins abort + 任务树整树 abort（幂等）。
         running.ctx.cancel();
         lan5355::unregister_announcer(key);

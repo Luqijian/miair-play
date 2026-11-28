@@ -79,3 +79,53 @@ P13 按规划范围交付并达到可验证的客观同步指标（两成员首�
 
 验证环境：`cargo check --features ap2_std` 通过；`cargo test --features ap2_std --lib` 134 passed / 0 failed（新增 2 单测）；镜像经 `Dockerfile.p1.nobuildkit` 重建为 `84796c9223ad`（服务器无 buildx）。**P13 结论更新：6/7 缺陷修复并真机验证，具备"部分通过"基础；TV 腿待第三方决策，多成员组同步误差另案。**
 
+
+## 6. ✅ classic RAOP `et=1` 加密 + 物理音响真声验收（2026-11-29）
+
+> §5 遗留的"物理出声仍需真声卡"与"TV 腿待第三方决策"两条在本节收束。核心结论：**物理音响腿已完全打通并真声验收通过**；TV 腿（SHIELD 原生 AirPlay app）经协议层取证判定不可用，为第三方阻塞。
+
+### 6.1 决策边界（回应"是否糊弄"）
+
+用户明确要求：任何修改必须真的完成 AirPlay→MiPlay 协议适配，不得为凑当前环境投放而糊弄，且须明确最终移植目标。
+
+- **项目目标**：miaird = MiPlay sink + AirPlay source（`README`、`.handoff/HANDOFF.md:26/:153` 决策 D2=A）。miaird 是 AirPlay **sender**，不实现 receiver。
+- **本次改动性质**：给 `miaird/src/audio/raop.rs` 补 `et=1` 音频加密，属 **D2a/P11 既定范围**（`docs/plan/architecture-review-and-refactor-plan.md:471` "7.2 classic RAOP：raop_play → 原生 Rust 发送端（【决策 D2】）"、`:477` D2a 明列 "RTSP/SDP/AES-CBC/RSA-OAEP"），是补完既有决策，**非糊弄**。
+- **明确不做**：不修改任何第三方接收端源码（如给 Shairport4w 去掉 AES 强制）——那才是糊弄。
+
+### 6.2 实现（提交 `ce11bc3`）
+
+- 新建 `miaird/src/audio/raop_crypto.rs`（286 行）：手写 RSA-OAEP-SHA1（`vendor/crates/` 无 `rsa`/`cbc`，且 `.cargo/config.toml` 强制 vendored 离线，故用 `num_bigint::BigUint` + `sha1` 实现）+ AES-128-CBC；`encrypt_audio_payload` 只加密 `len/16*16` 整块、尾块明文（与 libraop `raopcl_encrypt` 及接收端 `HairTunes.cpp:120-135` 语义一致）。
+- RSA 公钥：AirPort Express 公开标准 RSA-2048（`n` 与 libraop `raop_client.c` / Shairport4w 内置私钥 modulus 逐字节相同），非私有 hack。
+- `miaird/src/audio/raop.rs` 接线：`RaopEncryption{rsaaeskey,iv,key}`；`build_sdp` 在 `a=fmtp:96` 后插 `a=rsaaeskey:<b64 无填充>` + `a=aesiv:<b64>`；`write_frames` 在 12B RTP 头之后逐包加密；开关 `MIAIR_RAOP_ENCRYPT=1`（默认明文 `et=0`）。
+- 144 单测通过；OAEP/AES 用接收端私钥双向交叉验证（Rust 与 Python 两套独立实现均正确还原 AES key）。
+
+### 6.3 真机端到端验收（P13C → Shairport4w 1.0.9.7 @ 192.168.50.10:5000）
+
+- 明文 SDP 时 Shairport4w SETUP 必 503（`HairTunes.cpp:183-193` `if (!m_AES.Open(...)) return false;`）；补 `et=1` 后 ANNOUNCE/SETUP/RECORD **全部 200**，`session=DEADBEEF`，`audio_remote=192.168.50.10:6004`。
+- 组同步误差 **1266µs**（非 165s）；连续推送 23284800 帧 ≈ 8.8 分钟。
+- **真声验证**：DELL U2723QX（NVIDIA HDA，本机唯一 ACTIVE 真实输出端点）`IAudioMeterInformation` 峰值随音乐起伏 `0.15~0.99`，持续非零 → 真实 PCM 已送达声卡渲染。
+- 本机无独立物理音响设备，只有 DELL 显示器内建音箱（HDMI/DP）+ Steam 虚拟设备；`Mi TV` HDMI 端点未连接。
+
+### 6.4 Track Info 不随切歌更新（提交 `1d91af7`）
+
+- 根因：`classic.rs` 的 `run_classic` / `run_native_classic` 两条输出循环都用 `tokio::select! { biased; ... }`，却把 `meta_tick` 分支写在 `pcm_rx`/`chunk` 之后；PCM 每 ~8ms 到一块使 chunk 分支几乎每轮都就绪，`meta_tick` 被无限饿死（真机 6 分钟零元数据）。
+- 修复：两条循环的 `meta_tick` 分支移到 `chunk` 之前（与 `ap2_std/output.rs` 既有正确顺序一致），原生路径元数据成功分支补 `info` 日志。
+- 真机验证：连续 `keyevent 87` 切歌，接收端面板 Track Info 从「王嘉尔/林俊杰 · 过」实时更新为「周传雄 · 秋天的海」，封面同步；音频持续输出。
+
+### 6.5 TV 腿（SHIELD）结论：第三方 app 协议层不可用
+
+SHIELD TV（Android 11，192.168.50.177）安装 `io.github.jqssun.airplay` v0.0.36 后经完整协议取证，判定 **不可用于 miaird 投放**：
+
+- `OPTIONS *` 的 `Public:` 无 `ANNOUNCE`；`ANNOUNCE` → `501 Not Implemented`（classic RAOP 不可用）。
+- `/pair-setup`：HTTP 语法一律 `404`；RTSP 语法返回**假 `200` 但 body 0 字节**（不解析 HAP TLV8、不回 M2），logcat `E/AirPlayNative: Invalid pair-setup data`。
+- 明文 `SETUP#1` → 200 但 body 为 `{}`（无 eventPort）；`SETUP#2` → `dataPort:0/controlPort:0`（无可用数据端口）；logcat 自证 `E/AirPlayNative: RAOP not initialized at SETUP, playing will fail!`。
+- 对照组：同探针打 shairport-sync 正常返回完整 M2（409B）。
+- ⇒ HAP 配对与 AP2 音频、classic RAOP 三条路均被该 app 拒绝，属**第三方 app 协议实现不完整**，非 miaird bug。TV 腿需换接收端方案（如换 app/版本，或走 mirroring/Cast 路径）。
+
+### 6.6 进度条 + 播放控制按键（DACP 服务端，提交见下）
+
+- **进度条**：`raop.rs::set_progress` 原把毫秒直接写进 `progress: start/cur/end`，但该行单位是 **44100Hz RTP 采样帧时间戳**（接收端 `Shairport4w.cpp:625` 用 `(end-start)/m_lfFreq`；libraop `raopcl_set_progress` 亦按 `NTP2TS(elapsed,sample_rate)` 换算）。修复为 `to_frames(ms)=ms*44100/1000`、`started=now.wrapping_sub(to_frames(cur_ms))`、`end=started+to_frames(end_ms)`。真机面板从 `--:--` 变为 `-01:20 / 02:43`（倒计时/总时长），播放中随时间推进。子进程路径（cliraop）用毫秒本就正确，未动。
+- **播放控制（DACP）**：新增 `miaird/src/dacp.rs`——`dacp_id()` 由 device_id FNV-1a 派生 8 位 hex；`DacpServer` 用 axum 起 `/ctrl-int/1/*cmd`（`play|playresume|resume`→`group::control_all(false)`，`pause|playpause|stop`→`control_all(true)`，跳曲/快进仅记日志；MiPlay sink 无反向控制源能力，属诚实边界），**绑实例虚拟 IP** 避免多实例同端口冲突；`build_dacp_mdns()` 手写 PTR/SRV/TXT/A 四记录应答。mDNS 由 `lyra/server.rs` 统一广播（避免多 socket 抢 5353）。RAOP 请求链路注入 `DACP-ID: <dacp_id>` 头（tcp→wfd→media→classic→raop 逐层透传），使接收端 `HasMultimediaControl` 通过、按钮点亮。
+- **验证**：`cargo test --features ap2_std --lib` 147 passed（+3 dacp）、`--test raop_proto` 2 passed。真机：AVAHI 见 3 个 `iTunes_Ctrl_0CEAxxxx` @ 192.168.50.25x:9499；curl `GET /ctrl-int/1/pause` → 200 且日志 `classic RAOP 暂停（原生：停送帧，会话保持）`；Shairport4w 面板 7 个控制键 `enabled=True`。
+- **合规客户端端到端验证**：编写与 libraop `raop_server.c:696→search_remote_cb` 完全同构的 DACP 客户端（mDNS 查 `_dacp._tcp` → 解 SRV target + A 记录得 IP → 直连 `IP:port`），成功解析 P13C `A95000FB.local→192.168.50.251:9499` 并收到 `HTTP/1.1 200 OK`。⇒ **DACP 协议层实现正确，正规 AirPlay 动态控制可用**。
+- **已知环境限制（非代码问题）**：Shairport4w 的 DACP 客户端只做 `DNSServiceResolve` 拿 hostname（`sp_bonjour.cpp:390` `hosttarget`），再交给 Winsock `getaddrinfo` 二次解析（`MainDlg.cpp:384` `client.Connect(hostname,port)`）；本机 Windows 的 `getaddrinfo` 不走 Bonjour（`dns-sd -G v4` 能查 `A95000FB.local→192.168.50.251`，但 `Dns.GetHostAddresses`/TcpClient 均 `No such host`），故这台机器上面板按钮点亮但点击连接失败。**正规实现（libraop 等）解析 IP 直连不受影响**；要在这台 Windows 上验证面板点击，只需给 hosts 加 `192.168.50.251 A95000FB.local`（提权）。

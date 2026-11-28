@@ -1318,14 +1318,38 @@ impl RaopSender {
         self.set_parameter("text/parameters", body.as_bytes()).await
     }
 
-    /// 下发播放进度（毫秒），格式 `progress: start/current/end`。
+    /// 下发播放进度（`progress: start/cur/end`）。
+    ///
+    /// # 单位坑（P13 真机 2026-11-29）
+    ///
+    /// 入参是**毫秒**，但 `progress:` 协议行的三个数字**不是毫秒**，而是以
+    /// `sample_rate`（44100）计的 RTP 采样帧时间戳——接收端拿它除以采样率换
+    /// 算秒数（Shairport4w `Shairport4w.cpp:625` `(end-start)/m_lfFreq`；
+    /// libraop `raop_client.c:791` `raopcl_set_progress` 用
+    /// `NTP2TS(..., sample_rate)`）。若直接发毫秒，接收端会把 240000ms 当
+    /// 帧数算成 `240000/44100≈5.4s`，进度条严重错乱（真机已复现）。
+    ///
+    /// 换算对齐 libraop：以当前 RTP 时间戳 `self.timestamp` 为「now」，
+    /// `started = now - elapsed_frames`，`end = started + duration_frames`。
+    /// 单调递增的 `now` 让接收端 `started_ts` 每次重锚，进度条连续。
     pub async fn set_progress(
         &mut self,
         start_ms: u64,
         cur_ms: u64,
         end_ms: u64,
     ) -> io::Result<()> {
-        let body = format!("progress: {start_ms}/{cur_ms}/{end_ms}\r\n");
+        let _ = start_ms; // 保留签名兼容；实际以 cur 为 elapsed 重锚（同 libraop）
+        let sr = u64::from(RAOP_SAMPLE_RATE);
+        let to_frames = |ms: u64| -> u32 { ((ms as u128 * sr as u128) / 1000) as u32 };
+        let now = self.timestamp;
+        let elapsed = to_frames(cur_ms);
+        let started = now.wrapping_sub(elapsed);
+        let end = if end_ms > 0 {
+            started.wrapping_add(to_frames(end_ms))
+        } else {
+            now
+        };
+        let body = format!("progress: {started}/{now}/{end}\r\n");
         self.set_parameter("text/parameters", body.as_bytes()).await
     }
 

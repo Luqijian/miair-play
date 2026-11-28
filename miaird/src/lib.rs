@@ -6,6 +6,7 @@
 
 pub mod artwork;
 pub mod audio;
+pub mod dacp;
 pub mod discovery;
 pub mod identity;
 pub mod instance;

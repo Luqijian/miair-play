@@ -17,6 +17,7 @@ pub async fn run_classic_output(
     target: &str,
     mut pcm_rx: mpsc::Receiver<Vec<u8>>,
     encrypt: bool,
+    dacp_id: Option<String>,
     mut ctl: watch::Receiver<OutputCtrl>,
 ) -> Result<(), String> {
     let (host, port) = match target.rsplit_once(':') {
@@ -27,7 +28,7 @@ pub async fn run_classic_output(
     // P11：原生 Rust RAOP 发送端（`MIAIR_CLASSIC_NATIVE=1`）。保留上面的
     // `raop_play` 子进程路径作为一版 fallback（D2a 金丝雀策略）。
     if std::env::var("MIAIR_CLASSIC_NATIVE").as_deref() == Ok("1") {
-        return run_native_classic(&host, port, pcm_rx, ctl).await;
+        return run_native_classic(&host, port, pcm_rx, dacp_id, ctl).await;
     }
     // `-a`（ALAC）是 AirPlay 标准编码，真机兼容性最好。实测（2026-11-17）：
     // shairport-sync 3.3.8 下 ALAC 与 L16 均精确还原（440Hz 探测比值 =1.0000，
@@ -290,12 +291,12 @@ const NATIVE_PAUSE_KEEPALIVE: Duration = Duration::from_millis(100);
 /// 取 14 个完整 ALAC 帧（1408B/帧）。
 const NATIVE_SILENCE_BYTES: usize = NATIVE_FRAME_BYTES * 14;
 
-async fn native_connect(host: &str, port: u16) -> Result<super::raop::RaopSender, String> {
+async fn native_connect(host: &str, port: u16, dacp_id: Option<String>) -> Result<super::raop::RaopSender, String> {
     let opts = super::raop::RaopOptions {
         host: host.to_string(),
         port,
         local_ip: None,
-        dacp_id: None,
+        dacp_id,
         active_remote: None,
     };
     super::raop::RaopSender::connect(opts)
@@ -307,9 +308,10 @@ async fn run_native_classic(
     host: &str,
     port: u16,
     mut pcm_rx: mpsc::Receiver<Vec<u8>>,
+    dacp_id: Option<String>,
     mut ctl: watch::Receiver<OutputCtrl>,
 ) -> Result<(), String> {
-    let mut sender = native_connect(host, port).await?;
+    let mut sender = native_connect(host, port, dacp_id).await?;
     log::info!("classic RAOP 原生发送端已连接 → {host}:{port}（无 raop_play 子进程）");
     // P13 修复：与手机控制通道解耦的真实输出健康信号（Guard 覆盖所有退出路径）。
     let _output_guard = crate::web::OutputGuard::new();

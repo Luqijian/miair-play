@@ -439,6 +439,7 @@ impl FfmpegDecoder {
         ts_probe: bool,
         ap2_target: Option<&str>,
         speaker_name: &str,
+        dacp_id: Option<String>,
         output_ctl: tokio::sync::watch::Receiver<crate::audio::OutputCtrl>,
         // P13 多设备同步：组时间线成员；`Some` 时首个音频块按组截止时刻释放。
         group: Option<crate::miplay::group::GroupMember>,
@@ -498,8 +499,9 @@ impl FfmpegDecoder {
             } else if let Some(rest) = target.strip_prefix("classic://") {
                 let classic_target = rest.to_string();
                 let ctl = output_ctl.clone();
+                let dacp_id = dacp_id.clone();
                 ap2_task = Some(tokio::spawn(async move {
-                    if let Err(e) = crate::audio::run_classic_output(&classic_target, rx, false, ctl).await {
+                    if let Err(e) = crate::audio::run_classic_output(&classic_target, rx, false, dacp_id, ctl).await {
                         log::warn!("classic RAOP 输出结束: {e}");
                     }
                 }));

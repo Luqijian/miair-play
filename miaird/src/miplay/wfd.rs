@@ -28,6 +28,9 @@ pub struct WfdConfig {
     pub ap2_target: Option<String>,
     /// 本端虚拟音箱名（透传给接收端，同时供日志/事件区分实例）。
     pub speaker_name: String,
+    /// P13 DACP：本实例的 DACP-ID（8 位 hex），RAOP 请求带此头，接收端
+    /// 面板按钮才认领到本机 DACP 服务端。None = 不发该头（兼容旧行为）。
+    pub dacp_id: Option<String>,
     /// P9/S1-03：每会话输出控制（暂停/恢复/音量/停止）。
     pub output_ctl: tokio::sync::watch::Receiver<crate::audio::OutputCtrl>,
 }
@@ -188,7 +191,7 @@ pub async fn run_wfd(cfg: WfdConfig, media_signal: mpsc::UnboundedSender<()>) ->
             cfg.speaker_name.clone(),
         );
         let decoder_start =
-            FfmpegDecoder::start(&cfg.ffmpeg, cfg.ts_probe, cfg.ap2_target.as_deref(), &cfg.speaker_name, cfg.output_ctl.clone(), Some(group_for_media)).await;
+            FfmpegDecoder::start(&cfg.ffmpeg, cfg.ts_probe, cfg.ap2_target.as_deref(), &cfg.speaker_name, cfg.dacp_id.clone(), cfg.output_ctl.clone(), Some(group_for_media)).await;
         let mut decoder = match decoder_start {
             Ok(d) => d,
             Err(e) => {

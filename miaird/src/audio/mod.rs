@@ -369,7 +369,7 @@ pub async fn run_auto_output(
         }
         run_ap2_output(target, device_name, pcm_rx, ctl).await
     } else {
-        run_classic_output(target, pcm_rx, encrypt, ctl).await
+        run_classic_output(target, pcm_rx, encrypt, None, ctl).await
     }
 }
 

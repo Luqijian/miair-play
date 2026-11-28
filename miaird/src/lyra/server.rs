@@ -226,6 +226,15 @@ impl LyraMptServer {
                     let reply = build_mdns_response(&identity, service, &qname, port);
                     let _ = dns_tx.send_to(&reply, (MDNS_GROUP, 5353)).await;
                 }
+                // P13 DACP：随 lyra 的通告循环一起广播 _dacp._tcp（复用同一 5353
+                // 发送 socket，避免多 socket 绑同端口时 SO_REUSEPORT 抢包），
+                // 接收端面板按钮依赖此服务发现 DACP 主机。端口 = 控制端口 + 600。
+                {
+                    let dacp_id = crate::dacp::dacp_id(&identity);
+                    let dacp_port = port.saturating_add(600);
+                    let reply = crate::dacp::build_dacp_mdns(&identity, &dacp_id, dacp_port);
+                    let _ = dns_tx.send_to(&reply, (MDNS_GROUP, 5353)).await;
+                }
                 if round % 30 == 1 {
                     info!("mDNS 组播通告 #{round} 已发送");
                 }
@@ -546,7 +555,9 @@ fn handle_dns_query(
 ) -> Vec<(SocketAddr, Vec<u8>)> {
     let is_lyra = contains_qname(data, lyra_qname());
     let is_micon = contains_qname(data, micon_qname());
-    if !is_lyra && !is_micon {
+    let is_dacp = data.windows(5).any(|w| w == b"_dacp")
+        || String::from_utf8_lossy(data).contains("_dacp");
+    if !is_lyra && !is_micon && !is_dacp {
         return Vec::new();
     }
     st.queries += 1;
@@ -557,8 +568,13 @@ fn handle_dns_query(
     if is_micon {
         replies.push(build_mdns_response(identity, MI_CONNECT_TYPE, micon_qname(), port));
     }
+    if is_dacp {
+        let dacp_id = crate::dacp::dacp_id(identity);
+        let dacp_port = port.saturating_add(600);
+        replies.push(crate::dacp::build_dacp_mdns(identity, &dacp_id, dacp_port));
+    }
     info!(
-        "mDNS 单播响应已发至 {} (lyra={is_lyra} micon={is_micon}, src={}:5353)",
+        "mDNS 单播响应已发至 {} (lyra={is_lyra} micon={is_micon} dacp={is_dacp}, src={}:5353)",
         peer, identity.address
     );
     replies.into_iter().map(|r| (peer, r)).collect()

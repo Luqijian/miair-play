@@ -315,6 +315,29 @@ pub fn broadcast_control(key: &str, paused: bool, origin: Option<&str>) -> usize
     n
 }
 
+/// DACP 远程控制：把所有**当前已注册**的成员输出通道置为暂停/恢复。
+///
+/// 与 `broadcast_control` 的区别：后者面向「同一组」（键=手机 IP）且要递增
+/// 组代次；DACP 是接收端（Shairport4w 等）发来的、无组语义的全局遥控指令，
+/// 目标是"让本机正在播放的输出停下来/继续"。返回影响到的成员数。
+pub fn control_all(paused: bool) -> usize {
+    let map = ctls().lock().unwrap_or_else(|e| e.into_inner());
+    let mut n = 0usize;
+    for ((_key, member), ctl) in map.iter() {
+        if paused {
+            ctl.pause();
+        } else {
+            ctl.resume();
+        }
+        n += 1;
+        log::info!(
+            "DACP 远程控制: {} → 成员 {member}",
+            if paused { "PAUSE" } else { "RESUME" }
+        );
+    }
+    n
+}
+
 /// 计算播放截止时刻：`at_us + clamp(value_us, 0, MAX_LEAD_US)`。
 pub fn deadline_from(at_us: i64, value_us: i64) -> i64 {
     at_us + value_us.clamp(0, MAX_LEAD_US)

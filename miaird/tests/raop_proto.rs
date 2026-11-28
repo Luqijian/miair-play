@@ -335,7 +335,14 @@ async fn full_session_emits_spec_compliant_wire_format() {
     let parameters = &requests[3..7];
     assert_eq!(parameters[0].body_text(), "volume: -20.000000\r\n");
     assert_eq!(parameters[0].header("content-type"), Some("text/parameters"));
-    assert_eq!(parameters[1].body_text(), "progress: 0/1000/60000\r\n");
+    // 进度行的三个数字是 44100Hz 采样帧时间戳（DACP/libraop 语义），不是毫秒：
+    // set_progress(0, 1000ms, 60000ms) 在当前 RTP ts=0 时换算为
+    // started = 0 - 1000ms*44.1 = 0 - 44100（u32 回绕）= 4294923196；now = 0；
+    // end = started + 60000ms*44.1 = started + 2646000。
+    assert_eq!(
+        parameters[1].body_text(),
+        "progress: 4294923196/0/2601900\r\n"
+    );
     assert_eq!(
         parameters[2].header("content-type"),
         Some("application/x-dmap-tagged")

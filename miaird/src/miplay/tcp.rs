@@ -304,6 +304,8 @@ async fn handle_control(
                                     ts_probe: std::env::var("MIAIR_TS_PROBE").as_deref() == Ok("1"),
                                     ap2_target: ap2_target.clone(),
                                     speaker_name: identity.display_name.clone(),
+                                    // P13 DACP：与实例 DACP 服务端一致的 8 位 hex id。
+                                    dacp_id: Some(crate::dacp::dacp_id(&identity)),
                                     // P9：每会话输出控制（暂停/恢复/音量/停止）。
                                     output_ctl: output_ctl_rx.clone(),
                                 };

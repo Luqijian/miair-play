@@ -165,6 +165,16 @@ cd /e/Project/miair_play/webui && npm run build
 - **提交**：`ce11bc3`（5 files, 427+/9-）。
 - **遗留**：本机无独立物理音响，能出声的只有 ①DELL U2723QX 显示器内建音箱（ACTIVE）②Steam Streaming 虚拟设备；名为 `Mi TV` 的 NVIDIA HDMI 端点未连接。TV 腿仍见 §4.1 第 4 项。
 
+## 4.4 进度条 + 播放控制按键（DACP 服务端，2026-11-29）
+
+> 回应 m03519「并不完美，进度条有问题，且播放控制按键都无法点击」+ m03520 选择「实现 DACP 服务端」。
+
+- **进度条（修 `raop.rs::set_progress`）**：`progress:` 行三数单位是 **44100Hz RTP 采样帧时间戳**，非毫秒（接收端 `Shairport4w.cpp:625` 用 `(end-start)/m_lfFreq`，libraop `raopcl_set_progress` 用 `NTP2TS`）。改为 `to_frames(ms)=ms*44100/1000`、`started=now.wrapping_sub(to_frames(cur_ms))`、`end=started+to_frames(end_ms)`。测试 `tests/raop_proto.rs:338` 断言改 `progress: 4294923196/0/2601900`。子进程路径（cliraop 用毫秒）本就正确，未动。真机面板从 `--:--` → `-01:20 / 02:43` 随时间推进。
+- **DACP 服务端（新 `miaird/src/dacp.rs`，约 300 行）**：`dacp_id()` = device_id FNV-1a 取 8 位 hex（稳定）；`DacpServer` 以 axum 提供 `/ctrl-int/1/*cmd`，**绑实例虚拟 IP**（不是 0.0.0.0，否则三实例 `Address already in use`）；`dispatch`：`play|playresume|resume`→`group::control_all(false)`、`pause|playpause|stop`→`control_all(true)`、跳曲/快进仅日志（MiPlay sink 无反向控制源能力，诚实边界）；`build_dacp_mdns()` 手写 PTR/SRV/TXT/A。mDNS 由 `lyra/server.rs` 统一随 announce 广播 + `handle_dns_query` 识别 `_dacp`（避免多 socket 抢 5353）。`group.rs` 增 `control_all(paused)` 遍历 `ctls()` 全局表。`DACP-ID` 头经 tcp→wfd→media→classic→raop 逐层注入 RAOP 请求，使接收端 `HasMultimediaControl` 通过、按钮点亮。
+- **验证**：`cargo test --features ap2_std --lib` **147 passed**（+3 dacp）、`--test raop_proto` **2 passed**。镜像 `010477c3fe9a`，容器 miair-p12 三实例 DACP 全起（`192.168.50.25{1,2,3}:9499`），avahi 见 `iTunes_Ctrl_0CEA{A5,AC,AB}98`。真机投 P13C 后 `RECORD ... DACP-ID: 0CEAAB98`，curl `/ctrl-int/1/pause` → 200 + `classic RAOP 暂停（原生：停送帧，会话保持）`，`playresume` 恢复、sync ts 持续递增。Shairport4w 面板 7 控制键 `enabled=True`（仅 IDC_MM_PLAY=1033 播放中禁用属正常）。
+- **合规客户端端到端**：写与 libraop `raop_server.c:696→search_remote_cb` 同构的客户端（mDNS 查 `_dacp._tcp`→解 SRV target+A 得 IP→直连），解析 P13C `A95000FB.local→192.168.50.251:9499` 并得 `HTTP/1.1 200 OK` ⇒ **DACP 协议层正确，正规动态控制可用**。
+- **已知环境限制（非代码）**：Shairport4w DACP 客户端只做 `DNSServiceResolve` 拿 hostname（`sp_bonjour.cpp:390`）再交 Winsock `getaddrinfo`（`MainDlg.cpp:384` `client.Connect(hostname,port)`）；本机 Windows `getaddrinfo` 不走 Bonjour（`dns-sd -G v4` 可查 `A95000FB.local→192.168.50.251`，但 `Dns.GetHostAddresses`/TcpClient `No such host`）→ 面板按钮点亮但点击连接失败。正规实现解析 IP 直连不受影响；本机若要验证面板点击，hosts 加 `192.168.50.251 A95000FB.local`（提权）即可。
+
 ## 5. 关键决策与约束（勿推翻）
 
 ### 用户已批准决策（m00958）
