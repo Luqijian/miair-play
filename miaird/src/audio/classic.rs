@@ -320,31 +320,16 @@ async fn run_native_classic(
 
     // 启动预缓冲：先囤最多 1.5s 输入音频再开始节流发送。仅单成员会话启用
     //（多成员组是首帧对齐开环同步，单独给 classic 成员加启动延迟会破坏组内
-    // 对齐，故 `media.rs` 只在 `group.is_none()` 时传 true）。
+    // 对齐，故 `media.rs` 只在组内成员数 <=1 时传 true）。
     // 真机教训（2026-11-29）：平板 TS 平均速率≈实时、按 WiFi 突发到达，
     // 不预缓冲时任何 >0.5s 的供给停顿都会直接变成接收端静音（真机「卡顿」）。
-    // 预缓冲在会话起点建立余量；之后的突发由 media.rs 的 6s PCM 队列继续吸收。
-    // 期间不轮询 ctl：Stop 最多延迟 3s 响应，可接受。
+    // 注意：`media.rs` 的组 deadline 门在首块 PCM 之前不供水，所以填充必须
+    // 等「第一块到达」才开始（见主循环 chunk 分支），会话启动时就填只会
+    // 填到 0ms（真机实测）。
+    // 期间不轮询 ctl：Stop 最多延迟 ~1.5s 响应，可接受。
+    let prebuffer_target = 48_000 * 4 * 3 / 2; // 1.5s @48k 立体声 s16
     let mut prebuffer_queue: std::collections::VecDeque<Vec<u8>> = Default::default();
-    if prebuffer {
-        let target_bytes = 48_000 * 4 * 3 / 2; // 1.5s @48k 立体声 s16
-        let fill_deadline = Instant::now() + Duration::from_secs(3);
-        let mut filled = 0usize;
-        while filled < target_bytes && Instant::now() < fill_deadline {
-            match tokio::time::timeout(Duration::from_millis(400), pcm_rx.recv()).await {
-                Ok(Some(chunk)) => {
-                    filled += chunk.len();
-                    prebuffer_queue.push_back(chunk);
-                }
-                Ok(None) => break, // 上游已关闭
-                Err(_) => continue, // 暂无数据，继续等到 deadline
-            }
-        }
-        log::info!(
-            "classic RAOP 预缓冲 {}ms 后开始送流（目标 1500ms）",
-            filled * 1000 / (48_000 * 4)
-        );
-    }
+    let mut prebuffering = prebuffer;
 
     let mut resampler = Resampler::new();
     let mut pending: Vec<u8> = Vec::new();
@@ -461,13 +446,38 @@ async fn run_native_classic(
                 }
             }
             chunk = async {
-                // 先消费启动预缓冲（见上方填充逻辑），空了再等上游 PCM。
+                // 先消费启动预缓冲（见上方说明），空了再等上游 PCM。
                 if let Some(chunk) = prebuffer_queue.pop_front() {
                     return Some(chunk);
                 }
                 pcm_rx.recv().await
             } => {
                 let Some(chunk) = chunk else { break };
+                if prebuffering {
+                    // 首块到达才开始预缓冲：media.rs 的组 deadline 门在首块前
+                    // 不供水，启动即填只会填到 0ms。上限 1.5s（供给慢就带
+                    // 已有存量直接开送，不做无限等待）。
+                    prebuffering = false;
+                    let mut buffered = chunk.len();
+                    prebuffer_queue.push_back(chunk);
+                    let fill_deadline = Instant::now() + Duration::from_millis(1500);
+                    while buffered < prebuffer_target && Instant::now() < fill_deadline {
+                        match tokio::time::timeout(Duration::from_millis(400), pcm_rx.recv()).await
+                        {
+                            Ok(Some(c)) => {
+                                buffered += c.len();
+                                prebuffer_queue.push_back(c);
+                            }
+                            Ok(None) => break, // 上游已关闭
+                            Err(_) => continue,
+                        }
+                    }
+                    log::info!(
+                        "classic RAOP 预缓冲 {}ms 后开始送流（目标 1500ms）",
+                        buffered * 1000 / (48_000 * 4)
+                    );
+                    continue;
+                }
                 if paused {
                     continue;
                 }
