@@ -161,3 +161,13 @@ SHIELD TV（Android 11，192.168.50.177）安装 `io.github.jqssun.airplay` v0.0
 - **根因①：pace 判定死区（成片丢内容）**。`write_frames` 批量入口重锚检查用不带 `PACE_LEAD` 的 `lag > PACE_STALE(500ms)`，而逐包 `pace_action` 的 due 已提前 `PACE_LEAD(50ms)`——批量 lag ∈ (450ms, 500ms] 时批量不重锚、逐包却全部 Drop。Drop 按到达节拍推进媒体时钟（≈7.98ms/包），滞后永不收敛（Zeno），真机实测 **6.3s 内丢弃 50 包 ≈ 400ms 内容被销毁**（11:58:21「丢弃过时缓冲帧 1」→ 11:58:27「丢弃过时缓冲帧 51」）。修复：批量阈值对齐为 `lag > PACE_STALE - PACE_LEAD`，Drop 退化为兜底语义。
 - **根因②：平板 UI Pause/Resume 抖动**。450ms 内 6×Pause + 9×Resume，旧逻辑每次 Pause 立即停送帧 → 净静音 355ms。修复：输出任务侧 300ms 确认窗（`audio::PAUSE_DEBOUNCE`）——Pause 只登记 `pending_pause`，窗内 Resume 整个吞掉（日志「暂停抖动已吞掉…无静音缺口」），窗过由 pause_tick 落地。`classic.rs` 原生路径与 `ap2_std/output.rs` 同构；子进程路径（MIAIR_CLASSIC_NATIVE=1 时不用）不改。
 - **真机验收（平板投 P13C，75s 关联采样）**：`丢弃过时缓冲帧` **0 条**（修复前 50 条/6.3s）；Pause 风暴 5×Pause→Resume 全部被吞（日志「暂停抖动已吞掉」）；播放窗口 200ms 粒度峰值采样 **0 个归零样本**（峰值最高 0.99987），唯一零段是投送开始前 18s；重锚 4 次（lag 456–504ms，全部走重锚不丢帧）；同步误差 787µs；镜像 `b5d1a29da76e`。
+
+### 6.11 丢拍根因：TsDecryptor 跨 RTP 帧不解密加密前缀（2026-11-29，提交 `be1b554`）
+
+用户复听反馈「卡顿没了但是出现了丢拍」（m06344）。本轮用受控实验 + 网络级测量把缺口逐层剥离，最终定位到解密层：
+
+- **测量闭环**：ffmpeg 相同参数对本地生成的干净 AAC-TS 流输出 **100.05%**（三种参数组合均无损）→ ffmpeg 与参数无罪；pcap 显示平板→miaird 的 TCP 媒体流 **TS continuity counter 0 跳变、PES 46.89 个/s = 100.0% 实时**（PTS 速率 89,968.8Hz ≈ 标称 90,000）→ 供给无缺口；但 ffmpeg 解码输出 WAV 只有 **90.4-95.3%** → **缺口在我们喂给 ffmpeg 的解密流里**。
+- **根因**：音频 PES（~400B，加密前缀 `ENCRYPT_PREFIX=256B`）约 **20% 概率跨 `decrypt()` 调用（跨 RTP 帧）边界**（wfd5.pcap 实测 straddle 555/2776）。旧实现对 `live=false`（上一调用）的 span 不回写明文（数据已交给 ffmpeg）——即 PES 头部的 256B 加密前缀在 PES 起始所在的调用里**以密文**转发给 ffmpeg，该 AAC 帧解不出 → 掩蔽 → 内容缺口；缺口使输出长期慢于实时（真机 ts 速率 92.8%），接收端 Shairport4w 2.25s START_FILL 缓冲耗尽后周期性饥饿（每次 **2.2s 静音**，与 282 块×352/44100≈2.25s 精确吻合）= 用户听到的丢拍。
+- **修复**：`TsDecryptor` 加 `pending_ts` hold-back——`decrypt()` 前置 pending 重解析；循环记录 `pes_start_off`；结束时 PES 未完成则把 `pes_start_off` 之后的整包 TS 扣留并截断返回值（最多延迟一个 RTP 帧 ≈24ms），下次调用前置。附带修复 `finish_pes` 消费后不清 pes/spans 导致的 pes_completed 双计数。
+- **验证**：148 lib + 7 miplay_media 全过（新增 straddle 回归测试：跨调用扣留后前缀正确解密、同调用多包不受影响）；真机 60s WAV 速率 **99.98%**（修复前 91.9%）、**120s 速率 100.00%（23,040,000B 精确等于实时）**、`丢弃过时缓冲帧`/`PCM 队列满`/重锚 **全部 0**、端点峰值 150/150 无静音样本（修复前每 25-46s 一次 2.2s 静音窗）、Pause 抖动 2 次全被 300ms 窗吞掉、会话稳定无 TEARDOWN。镜像 `44c948c6d0f5`。
+- 过程遗留教训：测量脚本对 `greater 200` 抓包须按 TCP seq 去重（any 设备物理+桥口各抓一份）；PUSI 位是 `byte1 & 0x40`（`byte3 & 0x40` 是 AF control）；ffmpeg stderr 仅退出时读前 1000 字符，历史错误不可见。

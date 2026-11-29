@@ -201,6 +201,15 @@ cd /e/Project/miair_play/webui && npm run build
 - **暂停抖动**：平板 UI 450ms 内 6×Pause+9×Resume，旧逻辑每次 Pause 立即静音 355ms。修复：输出任务侧 `audio::PAUSE_DEBOUNCE=300ms` 确认窗，窗内 Resume 吞掉（`classic.rs` 原生路径 + `ap2_std/output.rs` 同构）。
 - **验收**：`丢弃过时缓冲帧`=0；Pause 风暴全部被吞；播放窗口峰值采样 0 归零（峰值 0.99987）；重锚 4 次不丢帧；同步 787µs。详见 `docs/plan/phase-p13-record.md` §6.10 / `phase-p13-live-test-report.md` §10.10。
 
+## 4.8 丢拍根因：TsDecryptor 跨 RTP 帧不解密加密前缀（2026-11-29，提交 `be1b554`）
+
+> 用户「卡顿没了但是出现了丢拍」（m06344）。受控实验 + 网络级测量逐层剥离定位。
+
+- **测量链**：ffmpeg 对干净 AAC-TS 流 100.05%（参数无罪）→ 平板 TCP/TS/PES/PTS 全 100% 实时（供给无罪）→ ffmpeg 解码输出 90.4-95.3%（缺口在解密层）。
+- **根因**：音频 PES（加密前缀 256B）约 20% 跨 `decrypt()` 调用（跨 RTP 帧），旧实现只回写 `span.live` → PES 头部 256B 加密前缀以密文喂给 ffmpeg → AAC 帧解不出 → 输出 ~93% 实时 → 接收端 2.25s 缓冲周期性饥饿（每次 2.2s 静音 = 丢拍）。
+- **修复**：`miaird/src/miplay/media.rs` `TsDecryptor.pending_ts` hold-back（未完成 PES 整包 TS 扣留，下次前置重解析，延迟 ≈24ms）；附带修 pes_completed 双计数。
+- **验收**：60s WAV 速率 99.98%（前 91.9%）、120s **100.00%**；丢弃/队列满/重锚全 0；峰值 150/150 无静音；straddle 回归测试 ×2（`miaird/tests/miplay_media.rs`）。详见 record §6.11 / report §10.11。
+
 ## 5. 关键决策与约束（勿推翻）
 
 ### 用户已批准决策（m00958）
