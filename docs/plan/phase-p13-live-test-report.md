@@ -279,3 +279,25 @@ classic RAOP 输出结束: ... SETUP .../stream 返回 HTTP 400 Bad Request（bo
 **最终判定（TV 腿）**：本环境两台可用 TV 侧接收端均无法完成标准 RAOP 会话建立——SHIELD jqssun 是私有 `et=3` FairPlay v3（ANNOUNCE 501）；`横塘的电视` aircast 是 shairport 派生怪实现（ANNOUNCE 200 但 SETUP 恒 400）。无替代接收端 APK，GitHub/codeload 网络受限拉不到源码分析。**TV 腿在本环境无合格标准 RAOP 接收端可用；AirPlay 1 兼容性以 Shairport4w（标准 RAOP et=1）端到端验证结果为准。** 为让 aircast 出声需逆向其非标 RTSP/SETUP 细节，属偏离"标准 AirPlay1+2 兼容"目标的糊弄动作，不做。
 
 **补充：SETUP 路径假设亦被证伪**。曾假设 aircast 要求 SETUP 复用 ANNOUNCE 会话 URL（`/{session_id}`）而非 `/stream`，遂临时加诊断开关 `MIAIR_RAOP_SETUP_SESSION_URL=1` 实测：`SETUP rtsp://192.168.50.50:47000/2845736947`（会话路径）**仍返回 HTTP 400 Bad Request**。即 aircast 对 `/stream` 与 `/{session_id}` 两种路径、四种 Transport 变体（UDP no-interleaved / UDP server_port / TCP interleaved / UDP plain）、有/无 et=1 加密全部拒绝 SETUP，仅 ANNOUNCE 恒 200。TV 腿到此穷举完毕、正式结案（诊断开关已撤销）。
+
+### 10.7 HyperOS3 平板端到端投送验收（2026-11-29，提交 `854a372` + `8f8d740`）
+
+**第一幕：平板发现修复（`854a372`）**。Xiaomi Pad 6 Pro（HyperOS3 OS3.0.7.0，192.168.50.25）picker 只列本机+真音箱。取证链：平板 mDNS 查询与 miaird 应答均正常；MPT/KCP sync→ECDH→加密逻辑连接（client_channel=1464/1465）→0x21 加密帧全部成功；停滞点为 54B 控制握手 `0101ffff 0000002e …`（MIUI 手机是 30B），被 `control_frame_handler` 的 `len==30` 硬校验静默丢弃。放宽为 `len>=8 && 前缀 0101ffff` 后平板 picker 列出 P13A/B/C 全部三台；tcpdump 证实平板→.251/.252/.253:8899 各 8 包（199/78/24B）、三实例各回 8 包（224/78/24B），完全对称。
+
+**第二幕：投送后无声 → 节流 Zeno 死锁定位与修复（`8f8d740`）**。平板投 P13C 后 RAOP 会话全通（同步误差 386µs、元数据「云水禅心/李迩泰」下发正常）但接收端零 RTP、Windows 端点峰值恒 0。证据链：
+1. 跨主机 UDP 对照（服务器→Windows:6001）通，排除网络/防火墙；
+2. 服务器 tcpdump 15s 窗口 **0 个 UDP 发往 192.168.50.10**——发送端根本没发包；
+3. 日志持续刷 `classic RAOP 节流: 丢弃过时缓冲帧 N（落后 1.19~1.23s）`，丢弃速率 ≈ 125 包/s == 实时到达速率，滞后值**稳定不收敛**；
+4. PCM 捕获文件按实时增长（188416B/s）——生产端正常，是**节流器把整个流丢光**。
+
+根因：`pace_action` 的 Drop 路径每丢一包媒体时钟快进 7.98ms，但按实时到达的下一包 8ms 后才到——追赶速度==墙钟速度（Zeno 死锁）。流出现 0.5~1s 停顿（小于 `PACE_RESUME_GAP=1s` 不触发中断重锚）即永久锁死。修复：连续丢弃 64 包仍不收敛 → 重锚墙钟接受延迟恢复送流（`PACE_REANCHOR_DROPS=64`）。
+
+**第三幕：修复后平板实际投送验收（决定性通过）**。平板控制中心选 P13C，小米音乐 `state=PLAYING(3)`：
+```
+MiPlay 检测到非静音 PCM: 输入后 24580ms, peak=175
+classic RAOP 首帧已发送: seq=1 ts=0 → 192.168.50.10:6004
+classic RAOP sync 已发送: ts=983488 → 1028544 → 1072896 → 1116192 → 1157376（每秒 +44100 递增）
+classic RAOP 节流: 连续丢弃 64 包仍落后 0.62s，重锚墙钟接受延迟   ← 停顿自愈，不再锁死
+/api/health {"ok":true,...,"sessions":1,"outputAlive":1,"lastOutputSecondsAgo":0}
+```
+Windows `IAudioMeterInformation` 渲染端点峰值连续采样：`0.418928 → 0.559910 → 0.488613 → 0.500998 → 0.570766 → 0.510570`（此前恒 0.000000）——**平板 → miaird(P13C) → Shairport4w → Windows 渲染端点全链路真实音频信号确认**。手机回归 sanity 正常。环境注：验收时 DELL 显示器 HDMI 音频端点不在 ACTIVE 列表（显示器休眠），PCM 送达 Windows 默认设备 Steam Streaming Speakers；物理听感需显示器音频端点恢复 ACTIVE。
