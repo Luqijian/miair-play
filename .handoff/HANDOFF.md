@@ -175,6 +175,15 @@ cd /e/Project/miair_play/webui && npm run build
 - **合规客户端端到端**：写与 libraop `raop_server.c:696→search_remote_cb` 同构的客户端（mDNS 查 `_dacp._tcp`→解 SRV target+A 得 IP→直连），解析 P13C `A95000FB.local→192.168.50.251:9499` 并得 `HTTP/1.1 200 OK` ⇒ **DACP 协议层正确，正规动态控制可用**。
 - **已知环境限制（非代码）**：Shairport4w DACP 客户端只做 `DNSServiceResolve` 拿 hostname（`sp_bonjour.cpp:390`）再交 Winsock `getaddrinfo`（`MainDlg.cpp:384` `client.Connect(hostname,port)`）；本机 Windows `getaddrinfo` 不走 Bonjour（`dns-sd -G v4` 可查 `A95000FB.local→192.168.50.251`，但 `Dns.GetHostAddresses`/TcpClient `No such host`）→ 面板按钮点亮但点击连接失败。正规实现解析 IP 直连不受影响；本机若要验证面板点击，hosts 加 `192.168.50.251 A95000FB.local`（提权）即可。
 
+## 4.5 HyperOS3 平板发现不了 miair 设备（lyra 控制握手长度，2026-11-29）
+
+> 回应 m05122「HyperOS3 系统的平板搜索不到 miairplay 的设备，请排查」。提交 **`854a372`**。
+
+- **现象**：Xiaomi Pad 6 Pro（HyperOS3 / OS3.0.7.0，adb 49739b98，192.168.50.25）控制中心 picker 只列本机+真音箱，无任何 P13x；同期手机（MIUI）三台全列。
+- **取证**：平板 mDNS 层正常（嗅探到 `_lyra-mdns._udp`/`_miot-central._tcp` 查询，miaird 三实例回包合法）；MPT/KCP 会话正常建立（sync→ECDH 安全通道→加密逻辑连接 accepted→0x21 加密帧→54B 控制握手）。**停滞点**：平板发 `0101ffff 0000002e …`（**54B**）控制握手，miaird 的 `control_frame_handler`（`lyra/server.rs:466`）写死 `frame.len() == 30` 才回显（Mi 10 Pro 是 30B），54B 被静默丢弃 → 0x81 控制认证无从发起 → picker 列不出设备。
+- **修复**：回显条件放宽为 `frame.len() >= 8 && frame[..4] == b"\x01\x01\xff\xff"`（对任意长度 `0101ffff` 握手原样回显），新增 54B 平板变体回归测试（`control_handshake_54b_tablet_variant_echoed`）。148 单测全过。
+- **验证**：镜像重建部署后，平板 picker 列出 **P13A/P13B/P13C 全部三台**；日志 `控制通道握手 54B，回显` + `控制通道 0x81 解密` + 认证响应（wlan0ip=.251/.252）；tcpdump 证实三实例（.251/.252/.253:8899）会话流量完全对称（各 8 包进/8 包出，199/78/24B↔224/78/24B）。注意平板 picker 有**扫描缓存**：偶发只列部分设备时，重开 picker 触发新扫描即可。
+
 ## 5. 关键决策与约束（勿推翻）
 
 ### 用户已批准决策（m00958）
