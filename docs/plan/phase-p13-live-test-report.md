@@ -261,3 +261,19 @@ logcat: Sender connected (1) → Sender disconnected (0) → video_flush
 ```
 
 对比 fp-setup（16 字节即返 142B FPLY M2 正确响应），ANNOUNCE 的 501 是**真实协议级拒绝**，非格式问题。**最终判定：jqssun app 确实不实现标准 RAOP 的 ANNOUNCE 端点，不能作为标准 AirPlay 1 发送端的验证载体。** 结合其无 `fex`/`protovers`/AP2 特征位（非 AP2）、唯一可用私有 et=3 FairPlay v3，以及 SHIELD 无其它接收端可装、GitHub API 限流拉不到替代 APK——TV 腿在本环境无可打通的合格接收端，结论维持 §10.3：以 Shairport4w（标准 RAOP et=1）端到端验证作为 AirPlay 1 兼容性证据。
+
+### 10.6 补充：`横塘的电视`(aircast MiTV) 亦不支持标准 RAOP 会话建立（2026-11-29 Round 7）
+
+继续排查 TV 腿时发现网络里还有第二个 TV 侧 AirPlay 接收端——`横塘的电视`（mDNS: `MITV.local` / `192.168.50.50` / **_raop SRV port=47000_**，TXT `am=AppleTV3,2` `et=0,3,5` `vs=220.68` `ft=0x527FFFF7,0x1E`；`_airplay._tcp` `features=0x527FFFF7,0x1E` **无 fex/protovers/gcgl**，即 AP1 非 AP2）。这是 HAOS 上的 aircast（philippe44 AirConnect/airstream 派生，收 AirPlay 再转 Cast→SHIELD）。
+
+用**已验证可用的 miaird classic RAOP 发送端**（`MIAIR_RAOP_ENCRYPT` 逻辑，同一套经 Shairport4w 真机验证的代码）指向 `classic://192.168.50.50:47000` 实测：
+```
+classic RAOP 原生协商开始: 接收端 192.168.50.50:47000
+classic RAOP → ANNOUNCE .../3420145515（body=615B）  ← ANNOUNCE 200 OK（4 个头，body=0B）
+classic RAOP → SETUP .../stream（Transport: RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port=52477;timing_port=43111）
+classic RAOP 输出结束: ... SETUP .../stream 返回 HTTP 400 Bad Request（body=）
+```
+- `GET /info`：`features=130367356919`、`model=AppleTV3,2`、`name=横塘的电视`、`audioFormats` type 100/101（ALAC）、1920×1080。
+- 手探（带完整 `Client-Instance`/`DACP-ID`/`Active-Remote` 头）对该服务器 ANNOUNCE 恒返回非标状态行 `RTSP/1.0 2419075440`（`Connection: close`），SETUP 四种 Transport 变体（UDP no-interleaved / UDP server_port / TCP interleaved / UDP plain）**全部 400**。
+
+**最终判定（TV 腿）**：本环境两台可用 TV 侧接收端均无法完成标准 RAOP 会话建立——SHIELD jqssun 是私有 `et=3` FairPlay v3（ANNOUNCE 501）；`横塘的电视` aircast 是 shairport 派生怪实现（ANNOUNCE 200 但 SETUP 恒 400）。无替代接收端 APK，GitHub/codeload 网络受限拉不到源码分析。**TV 腿在本环境无合格标准 RAOP 接收端可用；AirPlay 1 兼容性以 Shairport4w（标准 RAOP et=1）端到端验证结果为准。** 为让 aircast 出声需逆向其非标 RTSP/SETUP 细节，属偏离"标准 AirPlay1+2 兼容"目标的糊弄动作，不做。
