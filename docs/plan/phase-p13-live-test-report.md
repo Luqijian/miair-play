@@ -203,3 +203,50 @@ WARN miaird::audio::ap2_std::output 标准 AP2 进度下发失败: SET_PARAMETER
 编译/单测：`cargo check --features ap2_std` 通过；`cargo test --features ap2_std --lib` 134 passed / 0 failed（新增 2 单测 `detects_transport_death`/`keeps_protocol_errors_non_fatal`）。镜像经 `Dockerfile.p1.nobuildkit`（无 buildx 环境）重建为 `84796c9223ad`，`docker rm -f && run --env-file` 生效。
 
 **结论更新**：6/7 缺陷修复并真机验证通过，P13 具备"部分通过"基础；TV 腿（#4）待第三方决策，多成员组同步误差另案。
+
+---
+
+## 10. 后续两轮真机验收（2026-11-29）：物理音响腿打通 + SHIELD 版本判定
+
+§9 之后又完成两轮真机攻坚。**结论：物理音响腿（classic RAOP）已完全打通并通过真声验证；TV 腿经严格协议取证判定为第三方 app 版本能力所限，非本项目可修。**
+
+### 10.1 物理音响腿：classic RAOP `et=1` 加密打通（提交 `ce11bc3`）
+
+- **背景**：本机 `C:\Users\luqijian\Desktop\AirPlay-win-x64`（后改用 Shairport4w 1.0.9.7）作为 RAOP 接收端，`192.168.50.10:5000`。
+- **根因**：Shairport4w `src/HairTunes.cpp:183-193` `if (!m_AES.Open(...)) return false;` —— 明文 SDP 时 SETUP 必返 503。它要求 `et=1`（RSA-OAEP-SHA1 包装 AES key）。
+- **实现**（`miaird/src/audio/raop_crypto.rs` 新建 286 行 + `raop.rs` 接线）：手写 RSA-OAEP-SHA1（`num_bigint`+`sha1`，无 `rsa`/`cbc` crate，`.cargo/config.toml` 强制 vendored 离线）+ AES-128-CBC 逐包（固定 IV、只加密 `len/16*16` 整块、尾块明文，与 libraop `raop_client.c:315-343` 一致）；SDP 加 `a=rsaaeskey:`/`a=aesiv:`（base64 去 `=`）；开关 `MIAIR_RAOP_ENCRYPT=1`，默认明文回退。RSA 公钥定案=AirPort Express 公开标准密钥（与 libraop `raop_client.c` `char n[]` 逐字节同，非 hack）。
+- **真机**：ANNOUNCE/SETUP/RECORD 全 `200`，`session=DEADBEEF`，`audio_remote=192.168.50.10:6004`，组同步误差 1266µs（非 165s），连续推送 23284800 帧≈8.8 分钟。
+- **真声验证**（决定性）：`IAudioMeterInformation` 采 DELL U2723QX（本机唯一 ACTIVE 真实输出）端点峰值 `0.999869→0.727333→…→0.15~0.99` 随音乐起伏持续非零；对照 `.tmp/ToneTest.cs` 440Hz 正弦验证电平表可信。此前恒 0 只因媒体卡停在暂停态（用户 m03160 点播放后即出声）。
+
+### 10.2 元数据 / 进度条 / DACP 控制（提交 `1d91af7`、`3fd62f4`）
+
+- **Track Info 不随切歌更新（m03207）**：根因 `classic.rs` 两处 `tokio::select! { biased; }` 把 `meta_tick.tick()` 放在 `pcm_rx.recv()` 之后，PCM 每 8ms 就绪致 meta_tick 无限饿死。修复=移到 chunk 之前。真机切歌 `input keyevent 87` 后元数据立即更新（`温柔/五月天`→`Lydia/F.I.R.`→`后会无期/G.E.M.`）。
+- **进度条单位错误（m03519）**：`set_progress` 渡毫秒，但协议行是 44100Hz 采样帧时间戳（`Shairport4w.cpp:625` `(end-start)/m_lfFreq`）。修复=毫秒×44100/1000 换算；面板 `--:--`→`-01:20/02:43` 且随时间推进。
+- **播放控制键不可点（m03519）**：实现 DACP 服务端（`miaird/src/dacp.rs` 新建约 300 行，`/ctrl-int/1/*` axum + `_dacp._tcp` mDNS 由 `lyra/server.rs` 广播 + DACP-ID 头逐层注入 RAOP）。真机 curl `GET /ctrl-int/1/pause`→200、面板 7 控制键 `enabled=True`。
+  - **遗留（环境限制，非代码 bug）**：Shairport4w 点按钮需解析 DACP hostname `A95000FB.local`，但 Windows `getaddrinfo` 不走 Bonjour → `No such host`。`dns-sd -G v4` 能解析，libraop 用 mDNS 解析后的 **IP** 直连（`raop_server.c:672-687` `search_remote_cb` 用 `s->addr`），写 `.tmp/dacp_sim2.py` 模拟合规客户端 → `P13C pause: HTTP/1.1 200 OK`，证明 **DACP 协议层正确、正规客户端可用**；仅 Shairport4w 自身 `MyDNSServiceResolveReply`→Winsock getaddrinfo 的实现缺陷。绕过需 hosts 加 `192.168.50.251 A95000FB.local`（管理员权限）。
+
+### 10.3 TV 腿：SHIELD `io.github.jqssun.airplay` v0.0.36 版本判定（回应 m04162）
+
+**要求**：确认 SHIELD AirPlay 版本，目标=AirPlay1+2 兼容，勿偏离。
+
+**判定：SHIELD jqssun app 是 AirPlay 1 (RAOP) 实现，伪装成 AppleTV3,2，不是 AirPlay 2。**
+
+| 证据 | SHIELD (jqssun) | 真 AP2 (shairport-sync 5.6.3) |
+|---|---|---|
+| `_airplay` features | `0x5A7FFEF7,0x400` | `0x401C4A00,0x5C340` |
+| `fex` 扩展字段 | **无** | `fex=AEocQEDDBQA` |
+| `protovers` / `gcgl` | **无** | `1.1` / `gcgl=1` |
+| model | `AppleTV3,2` | `ShairportSync` |
+| `_raop.et` | `et=0,3,5` | `et=0,1` / `ek=1` |
+
+- `GET /info`：`features=4399564848887=0x4005A7FFEF7`、`model=AppleTV3,2`、`sourceVersion=220.68`、`pk`=32B、`vv=2`；AirPlay2 特征位（bit32/38/40/41/46/48/49/50/51/52/62）全 0。
+- **FairPlay `/fp-setup` 真实工作**（修正旧误判）：16 字节标准 M1 `46504c59030101000000000400000003` → `RTSP/1.0 200 OK` + `Content-Length: 142` + 真实 FPLY M2（`46504c59030102 00000082 02000f9f...`）。旧"假 200 空壳"结论系探测用 20 字节（应 16）所致。
+- **判定意义**：该 app 支持 `et=0,3,5`，其中唯一实际可用路径是 **et=3 FairPlay v3（Apple 私有 M1–M6，`docs/02-airplay-protocol.md:378` 成熟度 B）**；它是 AP1 而非 AP2，故 `ap2std://`(HAP) 必 404，`Public` 无 ANNOUNCE、ANNOUNCE 返 501 → 也不接受 `et=1` 标准 RAOP。
+- **对目标**：为它实现 Apple 私有 FairPlay v3 属"为当前环境糊弄"且偏离"标准 AirPlay 1(et=0/1) + AirPlay 2"目标，**不做**。TV 腿应改用支持标准 RAOP(et=0/1) 或真 AP2 的接收端。
+
+### 10.4 本轮结论
+
+- 物理音响腿：**完全通过**（et=1 加密 + 真声 + 元数据 + 进度条 + DACP）。
+- TV 腿：**第三方 app 版本能力所限，非本项目代码问题**；建议换接收端。
+- 测试：`cargo test --features ap2_std --lib` 147 passed；`--test raop_proto` 2 passed。
+- 提交：`48d7410`→`ce11bc3`→`1d91af7`→`3fd62f4`。
