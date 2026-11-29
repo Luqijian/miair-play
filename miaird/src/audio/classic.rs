@@ -19,6 +19,7 @@ pub async fn run_classic_output(
     encrypt: bool,
     dacp_id: Option<String>,
     mut ctl: watch::Receiver<OutputCtrl>,
+    prebuffer: bool,
 ) -> Result<(), String> {
     let (host, port) = match target.rsplit_once(':') {
         Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(5000)),
@@ -28,7 +29,7 @@ pub async fn run_classic_output(
     // P11：原生 Rust RAOP 发送端（`MIAIR_CLASSIC_NATIVE=1`）。保留上面的
     // `raop_play` 子进程路径作为一版 fallback（D2a 金丝雀策略）。
     if std::env::var("MIAIR_CLASSIC_NATIVE").as_deref() == Ok("1") {
-        return run_native_classic(&host, port, pcm_rx, dacp_id, ctl).await;
+        return run_native_classic(&host, port, pcm_rx, dacp_id, ctl, prebuffer).await;
     }
     // `-a`（ALAC）是 AirPlay 标准编码，真机兼容性最好。实测（2026-11-17）：
     // shairport-sync 3.3.8 下 ALAC 与 L16 均精确还原（440Hz 探测比值 =1.0000，
@@ -310,11 +311,40 @@ async fn run_native_classic(
     mut pcm_rx: mpsc::Receiver<Vec<u8>>,
     dacp_id: Option<String>,
     mut ctl: watch::Receiver<OutputCtrl>,
+    prebuffer: bool,
 ) -> Result<(), String> {
     let mut sender = native_connect(host, port, dacp_id).await?;
     log::info!("classic RAOP 原生发送端已连接 → {host}:{port}（无 raop_play 子进程）");
     // P13 修复：与手机控制通道解耦的真实输出健康信号（Guard 覆盖所有退出路径）。
     let _output_guard = crate::web::OutputGuard::new();
+
+    // 启动预缓冲：先囤最多 1.5s 输入音频再开始节流发送。仅单成员会话启用
+    //（多成员组是首帧对齐开环同步，单独给 classic 成员加启动延迟会破坏组内
+    // 对齐，故 `media.rs` 只在 `group.is_none()` 时传 true）。
+    // 真机教训（2026-11-29）：平板 TS 平均速率≈实时、按 WiFi 突发到达，
+    // 不预缓冲时任何 >0.5s 的供给停顿都会直接变成接收端静音（真机「卡顿」）。
+    // 预缓冲在会话起点建立余量；之后的突发由 media.rs 的 6s PCM 队列继续吸收。
+    // 期间不轮询 ctl：Stop 最多延迟 3s 响应，可接受。
+    let mut prebuffer_queue: std::collections::VecDeque<Vec<u8>> = Default::default();
+    if prebuffer {
+        let target_bytes = 48_000 * 4 * 3 / 2; // 1.5s @48k 立体声 s16
+        let fill_deadline = Instant::now() + Duration::from_secs(3);
+        let mut filled = 0usize;
+        while filled < target_bytes && Instant::now() < fill_deadline {
+            match tokio::time::timeout(Duration::from_millis(400), pcm_rx.recv()).await {
+                Ok(Some(chunk)) => {
+                    filled += chunk.len();
+                    prebuffer_queue.push_back(chunk);
+                }
+                Ok(None) => break, // 上游已关闭
+                Err(_) => continue, // 暂无数据，继续等到 deadline
+            }
+        }
+        log::info!(
+            "classic RAOP 预缓冲 {}ms 后开始送流（目标 1500ms）",
+            filled * 1000 / (48_000 * 4)
+        );
+    }
 
     let mut resampler = Resampler::new();
     let mut pending: Vec<u8> = Vec::new();
@@ -430,7 +460,13 @@ async fn run_native_classic(
                     }
                 }
             }
-            chunk = pcm_rx.recv() => {
+            chunk = async {
+                // 先消费启动预缓冲（见上方填充逻辑），空了再等上游 PCM。
+                if let Some(chunk) = prebuffer_queue.pop_front() {
+                    return Some(chunk);
+                }
+                pcm_rx.recv().await
+            } => {
                 let Some(chunk) = chunk else { break };
                 if paused {
                     continue;

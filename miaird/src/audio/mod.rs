@@ -359,6 +359,7 @@ pub async fn run_auto_output(
     device_name: &str,
     pcm_rx: mpsc::Receiver<Vec<u8>>,
     ctl: watch::Receiver<OutputCtrl>,
+    prebuffer: bool,
 ) -> Result<(), String> {
     let (host, port) = split_host_port(target);
     let (mode, _report, encrypt) = decide_protocol(&host, port).await;
@@ -369,7 +370,7 @@ pub async fn run_auto_output(
         }
         run_ap2_output(target, device_name, pcm_rx, ctl).await
     } else {
-        run_classic_output(target, pcm_rx, encrypt, None, ctl).await
+        run_classic_output(target, pcm_rx, encrypt, None, ctl, prebuffer).await
     }
 }
 
