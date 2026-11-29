@@ -144,3 +144,12 @@ SHIELD TV（Android 11，192.168.50.177）安装 `io.github.jqssun.airplay` v0.0
 - **环境根因①：/tmp tmpfs 满**。26 个 PCM 捕获 WAV（1.8G）把 1.9G tmpfs 吃满 → 新投送 `MiPlay WFD 会话结束: No space left on device (os error 28)` 即死（OpenDevice 后会话秒退、无任何输出）。清理 `/tmp/miair-data/capture-*.wav` 后恢复。**教训：长会话调试后必须清 `/tmp/miair-data`；该目录是调试产物非数据。**
 - **环境根因②：Shairport4w waveOut 绑定过期默认设备**。显示器休眠时 DELL U2723QX 端点从 ACTIVE 列表消失又回来，Shairport4w 早已 `waveOutOpen(WAVE_MAPPER)` 的句柄指向消失时的设备 → 解码正常（CPU 2%）但渲染零输出（端点峰值全 0）。**重启 Shairport4w 进程即恢复**（waveOut 重新绑当前默认设备）。判别方法：`[AllPeaks]::Read()` 全 0 但 Shairport4w CPU 在涨 → 重启接收端。
 - **修复后验收（决定性）**：平板投 P13C + 小米音乐 PLAYING → DELL U2723QX 端点峰值连续采样 `0.35/0.58/0.24/0.43/0.32`（此前全 0）；60s 统计：丢弃 8 包（0.1%，8ms 单包级）、重锚 17 次（不丢帧）、sync 每秒 1 条、`outputAlive=1`。电流声/成片丢包/时间错乱消除；间歇咔哒（单包丢弃 0.1%）属 WFD 抖动残留，可接受。
+
+### 6.9 听感卡顿第二轮修复：PCM 队列扩容 + classic 单成员预缓冲（2026-11-29，`1494a8d`/`b61e89e`/`8a5bda8`/`152fd7e`）
+
+用户复听反馈「实际听起来仍然很卡顿」（m05958）。逐层排查定位到两个此前不可见的丢数据点：
+
+- **PCM 队列太浅 + 静默丢块（主因，`1494a8d`）**：`media.rs` `AP2_QUEUE_CAPACITY=24`（仅 480ms），平板 TS 按 WiFi 突发到达，>480ms 突发即打满队列丢弃溢出 → 周期性内容空洞 = 卡顿。该丢弃走 `FULL_DROPS.fetch_add` 但**计数器无人读取、零日志**，极具迷惑性——PCM 捕获 WAV 写在丢弃点**之前**，捕获速率看似实时（170472B/s）。修复：容量 24→300（6s@48k，sink 场景连续性 > 低延迟，延迟上限由容量封顶，突发耗尽后队列自然回落）+ Full 分支每 50 次告警一条。修复后 queue-full 告警=0。
+- **classic 单成员启动预缓冲（`b61e89e`→`8a5bda8`→`152fd7e` 三轮迭代）**：供给停顿 >500ms 时 6s 队列只在有存量时才兜得住，启动即无余量。预缓冲 1.5s 仅在组内成员数 ≤1 时启用（组同步是首帧对齐开环，单独给 classic 成员加启动延迟会破坏组内对齐）。三轮教训：①启动即填失败——`media.rs` 组 deadline 门在首块 PCM 前不供水，填到 0ms（`预缓冲 0ms 后开始送流`）；②门控不能用 `group.is_none()`（wfd 恒传 `Some(GroupMember)`），改 `group::member_count(key)<=1`；③**填充必须等第一块到达才开始**（chunk arm 内 `prebuffering` 分支，上限 1.5s）。
+- **真机验收（`152fd7e`，平板投 P13C）**：日志 `classic RAOP 预缓冲 1512ms 后开始送流（目标 1500ms）` → `首帧已发送 seq=1`。90s 窗口：queue-full=0、Pause flap=0、重锚 8 次（不丢帧）、单包丢弃 3；DELL U2723QX 峰值 0.287 持续。对比修复前（9 重锚/min + 队列静默丢块风暴）显著改善。
+- 残留：重锚 ~5-6/min 属平板供给结构性停顿（平均速率≈实时，停顿消耗预缓冲后触发重锚；重锚不丢帧、理论上无听感），单包丢弃 ~2-4/min（每次 8ms，轻度咔哒）。若仍可闻，下一杠杆是动态 pace origin（供给快进时回退 origin 回补缓冲）而非继续加大静态缓冲。

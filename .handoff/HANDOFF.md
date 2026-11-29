@@ -184,6 +184,15 @@ cd /e/Project/miair_play/webui && npm run build
 - **修复**：回显条件放宽为 `frame.len() >= 8 && frame[..4] == b"\x01\x01\xff\xff"`（对任意长度 `0101ffff` 握手原样回显），新增 54B 平板变体回归测试（`control_handshake_54b_tablet_variant_echoed`）。148 单测全过。
 - **验证**：镜像重建部署后，平板 picker 列出 **P13A/P13B/P13C 全部三台**；日志 `控制通道握手 54B，回显` + `控制通道 0x81 解密` + 认证响应（wlan0ip=.251/.252）；tcpdump 证实三实例（.251/.252/.253:8899）会话流量完全对称（各 8 包进/8 包出，199/78/24B↔224/78/24B）。注意平板 picker 有**扫描缓存**：偶发只列部分设备时，重开 picker 触发新扫描即可。
 
+## 4.6 平板投送听感卡顿修复（PCM 队列扩容 + 单成员预缓冲，2026-11-29）
+
+> 回应 m05739「平板投送音频会出现电流声、大量丢包、时间错乱」→ §6.8/§10.8（9ea2f87）修成片丢帧后，用户复听仍卡顿（m05958）→ 本节第二轮。提交 **`1494a8d`** + **`152fd7e`**（含 `b61e89e`/`8a5bda8` 迭代）。
+
+- **PCM 队列太浅 + 静默丢块（主因）**：`media.rs` `AP2_QUEUE_CAPACITY=24`（480ms），平板 TS 按 WiFi 突发到达，>480ms 突发即打满队列丢溢出 → 周期性内容空洞。丢弃走 `FULL_DROPS` 计数器但**无人读取、零日志**；PCM 捕获 WAV 写在丢弃点之前，速率看似实时（170472B/s），极具迷惑性。修复：24→**300**（6s@48k）+ Full 告警每 50 次 1 条；真机 queue-full=0。
+- **classic 单成员预缓冲 1.5s**：仅组内成员 ≤1 启用（`group::member_count(key)<=1`；组同步是首帧对齐开环，不能单独给 classic 成员加启动延迟）。三轮教训：①启动即填会因 media.rs 组 deadline 门在首块前不供水而填到 0ms；②门控不能用 `group.is_none()`（wfd 恒传 `Some(GroupMember)`）；③**填充必须等第一块 PCM 到达才开始**（`classic.rs` chunk arm 内 `prebuffering` 分支，上限 1.5s）。真机 `预缓冲 1512ms 后开始送流`。
+- **验收（90s，平板投 P13C）**：Pause flap=0、queue-full=0、重锚 8 次（不丢帧）、单包丢弃 3 次（8ms 级）、DELL U2723QX 峰值 0.287 持续。详见 `docs/plan/phase-p13-record.md` §6.9 / `phase-p13-live-test-report.md` §10.9。
+- 残留：重锚 ~5-6/min 属平板供给结构性停顿（重锚不丢帧）；若复听仍可闻，下一杠杆是动态 pace origin（供给快进时回退 origin 回补缓冲）。
+
 ## 5. 关键决策与约束（勿推翻）
 
 ### 用户已批准决策（m00958）
