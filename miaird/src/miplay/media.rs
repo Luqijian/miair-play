@@ -258,6 +258,17 @@ pub struct TsDecryptor {
     have_iv: bool,
     pes: Vec<u8>,
     spans: Vec<PesSpan>,
+    /// 尚未解密完成的音频 PES 对应的整 TS 包（188B 对齐），扣下不发 ffmpeg，
+    /// 下一次 decrypt() 调用时 prepend 到输入开头再处理。
+    ///
+    /// P13 真机教训（2026-11-29）：音频 PES 加密前缀（ENCRYPT_PREFIX=256B，
+    /// 含 AAC 帧头）必须整体解密；若 PES 跨 decrypt() 调用（跨 RTP 帧），
+    /// 旧逻辑里前缀字节会在上一个调用中被原样（加密态）写给 ffmpeg
+    /// （live=false 的 span 无法回写），导致 ~9-20% 的 AAC 帧解不出 →
+    /// 内容缺口 → 接收端周期性饥饿（听感"丢拍"）。实测 straddle 率 20%
+    /// （wfd5.pcap 2776 个音频 PES 中 555 个跨帧）。扣下不完整的 PES
+    /// 让它整包解密，代价是最多延迟一个 RTP 帧（~24ms）。
+    pending_ts: Vec<u8>,
     pub stats: DecryptorStats,
 }
 
@@ -270,6 +281,7 @@ impl TsDecryptor {
             have_iv: false,
             pes: Vec::new(),
             spans: Vec::new(),
+            pending_ts: Vec::new(),
             stats: DecryptorStats::default(),
         }
     }
@@ -278,6 +290,7 @@ impl TsDecryptor {
         self.pes.clear();
         self.spans.clear();
         self.have_iv = false;
+        self.pending_ts.clear();
     }
 
     pub fn decrypt(&mut self, data: &[u8]) -> MediaResult<Vec<u8>> {
@@ -293,11 +306,17 @@ impl TsDecryptor {
                 self.have_iv = true;
             }
         }
-        let mut out = data.to_vec();
+        // 上一次调用扣下的不完整 PES TS 包接在本次输入开头（188B 对齐保持）。
+        let mut input = std::mem::take(&mut self.pending_ts);
+        input.extend_from_slice(data);
+        let mut out = input;
         for span in &mut self.spans {
             span.live = false;
         }
         let mut pos_in_pes = self.pes.len();
+        // 当前累积中音频 PES 的第一个 TS 包在 out 里的字节偏移。
+        // 若调用开始时已有未完成 PES（pending_ts 前置），它从 0 开始。
+        let mut pes_start_off = 0usize;
 
         for off in (0..out.len().saturating_sub(MPEGTS_PACKET_SIZE - 1)).step_by(MPEGTS_PACKET_SIZE) {
             let pkt = &out[off..off + MPEGTS_PACKET_SIZE];
@@ -322,47 +341,80 @@ impl TsDecryptor {
                 self.pes.clear();
                 self.spans.clear();
                 pos_in_pes = 0;
+                pes_start_off = off;
             }
             let n = MPEGTS_PACKET_SIZE - pay_off;
             self.spans.push(PesSpan { pos: pos_in_pes, len: n, out_offset: off + pay_off, live: true });
             pos_in_pes += n;
             self.pes.extend_from_slice(&out[off + pay_off..off + MPEGTS_PACKET_SIZE]);
         }
-        self.finish_pes(&key, &mut out)?;
+        let completed = self.finish_pes(&key, &mut out)?;
+        // PES 没在本调用内完成 → 扣下它的全部 TS 包（从 pes_start_off 到末尾），
+        // 下次调用前置到输入开头重新解析。这样加密前缀（ENCRYPT_PREFIX）永远
+        // 与 PES 完成处在同一次调用里，finish_pes 的写回能覆盖它。
+        // 代价：该 PES 到达 ffmpeg 最多延迟一个 RTP 帧（~24ms）。
+        if !completed && !self.pes.is_empty() {
+            let hold_len = out.len() - pes_start_off;
+            if hold_len % MPEGTS_PACKET_SIZE == 0 {
+                self.pending_ts = out[pes_start_off..].to_vec();
+                out.truncate(pes_start_off);
+                // PES 字节整体都在 pending_ts 里，下次从头重新解析，避免重复累积。
+                self.pes.clear();
+                self.spans.clear();
+            } else {
+                // 防御：输入未按 188B 对齐时退回旧行为（转发未解密前缀），
+                // 避免 pending_ts 破坏后续调用的包对齐。
+                log::debug!("TS 解密: 输入未按 188B 对齐（尾差 {}B），跳过 PES 扣留", hold_len % MPEGTS_PACKET_SIZE);
+            }
+        }
         Ok(out)
     }
 
-    fn finish_pes(&mut self, key: &[u8], out: &mut [u8]) -> MediaResult<()> {
+    /// 尝试完成当前累积的音频 PES：加密前缀解密并写回 `out` 中本调用新增的
+    /// TS 包位置（`span.live`）。返回 true 表示 PES 已被完整处理（此时
+    /// pes/spans 已清空）；false 表示 PES 不完整或无法处理，调用方据此决定
+    /// 是否把未完成部分扣留到下一次调用。
+    fn finish_pes(&mut self, key: &[u8], out: &mut [u8]) -> MediaResult<bool> {
         if self.pes.len() < 9 || self.pes[..4] != [0x00, 0x00, 0x01, 0xC0] {
-            return Ok(());
+            // 不是合法音频 PES 头：丢弃累积，避免无界增长。
+            if !self.pes.is_empty() {
+                self.pes.clear();
+                self.spans.clear();
+            }
+            return Ok(false);
         }
         let declared = ((self.pes[4] as usize) << 8) | self.pes[5] as usize;
         if declared > 0 && self.pes.len() < declared + 6 {
-            return Ok(());
+            return Ok(false); // 未收齐：保留累积，调用方扣留重试。
         }
         let payload_offset = 9 + self.pes[8] as usize;
         if payload_offset >= self.pes.len() {
-            return Ok(());
+            self.pes.clear();
+            self.spans.clear();
+            return Ok(false);
         }
         self.stats.pes_completed += 1;
-        let elementary = self.pes[payload_offset..].to_vec();
+        // 无论后续是否解密，这个 PES 都已消费完毕，清空避免下一个 pusi 时重复处理。
+        // take 走所有权；spans 要留给下面的写回循环用，一并取出。
+        let pes_full = std::mem::take(&mut self.pes);
+        let spans = std::mem::take(&mut self.spans);
+        let elementary = pes_full[payload_offset..].to_vec();
         if is_adts(&elementary) {
             self.stats.pes_skipped_adts += 1;
-            return Ok(());
+            return Ok(true);
         }
-        if let Some(iv) = pes_private_data_iv(&self.pes, payload_offset) {
+        if let Some(iv) = pes_private_data_iv(&pes_full, payload_offset) {
             self.stream_iv = iv;
             self.have_iv = true;
         } else if !self.have_iv {
             self.stats.pes_no_iv += 1;
-            return Ok(());
+            return Ok(true);
         }
         let enc_len = elementary.len().min(ENCRYPT_PREFIX) / AES_BLOCK_LEN * AES_BLOCK_LEN;
         if enc_len == 0 {
-            return Ok(());
+            return Ok(true);
         }
         let plain = aes128_cbc_decrypt(key, &self.stream_iv, &elementary[..enc_len])?;
-        let spans = self.spans.clone();
         for span in spans {
             let seg_end = span.pos + span.len;
             let lo = span.pos.max(payload_offset);
@@ -377,7 +429,7 @@ impl TsDecryptor {
             }
         }
         self.stats.decrypted_prefixes += 1;
-        Ok(())
+        Ok(true)
     }
 }
 

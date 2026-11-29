@@ -70,6 +70,75 @@ fn ts_decryptor_without_key_is_passthrough_and_reset_clears_state() {
     assert_eq!(decryptor.decrypt(&ts).unwrap(), ts);
 }
 
+/// 把 golden PES 拉长到跨两个 TS 包（PES 共 200B：pkt1 载荷 184B + pkt2 载荷 16B）。
+/// 回归 P13 真机"丢拍"根因：PES 跨 decrypt() 调用时，加密前缀曾被原样
+/// （加密态）发给 ffmpeg（live=false 的 span 无法回写）→ AAC 帧解不出。
+/// 修复后未完成的 PES 整包扣留（pending_ts），下次调用前置重解析。
+fn straddling_ts() -> (Vec<u8>, Vec<u8>) {
+    let mut pes = vec![0x00, 0x00, 0x01, 0xC0, 0x00, 0x00, 0x80, 0x01, 17, 0x80];
+    pes.extend_from_slice(IV);
+    pes.extend_from_slice(&from_hex(CIPHER_HEX));
+    pes.resize(200, 0); // 26B 头 + 32B 密文 + 142B 填充
+    let declared = (pes.len() - 6) as u16;
+    pes[4] = (declared >> 8) as u8;
+    pes[5] = (declared & 0xFF) as u8;
+
+    let mut pkt1 = vec![0u8; 188];
+    pkt1[0] = 0x47;
+    pkt1[1] = 0x51; // PUSI | PID 0x11
+    pkt1[2] = 0x00;
+    pkt1[3] = 0x10;
+    pkt1[4..].copy_from_slice(&pes[..184]);
+
+    let mut pkt2 = vec![0u8; 188];
+    pkt2[0] = 0x47;
+    pkt2[1] = 0x11; // 无 PUSI
+    pkt2[2] = 0x00;
+    pkt2[3] = 0x10;
+    pkt2[4..20].copy_from_slice(&pes[184..]); // 16B 尾部 + 168B 填充
+
+    (pkt1, pkt2)
+}
+
+#[test]
+fn ts_decryptor_holds_incomplete_pes_until_it_completes() {
+    let (pkt1, pkt2) = straddling_ts();
+    let mut decryptor = TsDecryptor::new(Some(KEY.to_vec()), Some(IV.to_vec()));
+
+    // 调用 1：PES 未完成 → 加密前缀必须被扣留，不给 ffmpeg 半个密文字节。
+    let out1 = decryptor.decrypt(&pkt1).unwrap();
+    assert!(
+        out1.is_empty(),
+        "未完成 PES 的 TS 包不应发给 ffmpeg（修复前这里带着密文前缀）"
+    );
+
+    // 调用 2：pending 前置 + 新包 → PES 完成 → 前缀解密写回。
+    let out2 = decryptor.decrypt(&pkt2).unwrap();
+    assert_eq!(out2.len(), 376);
+    let plain = from_hex(PLAIN_HEX);
+    // 第一段密文块已解成明文（修复前这里是 fb01c024... 密文）。
+    assert_eq!(&out2[30..30 + plain.len()], &plain[..]);
+    // PES 头与 IV 不被改写。
+    assert_eq!(&out2[4..10], &[0x00, 0x00, 0x01, 0xC0, 0x00, 0xC2]);
+    assert_eq!(&out2[14..30], IV);
+    assert_eq!(decryptor.stats.pes_completed, 1);
+    assert_eq!(decryptor.stats.decrypted_prefixes, 1);
+}
+
+#[test]
+fn ts_decryptor_same_call_multi_packet_pes_still_decrypted() {
+    let (pkt1, pkt2) = straddling_ts();
+    let mut both = pkt1.clone();
+    both.extend_from_slice(&pkt2);
+    let mut decryptor = TsDecryptor::new(Some(KEY.to_vec()), Some(IV.to_vec()));
+    let out = decryptor.decrypt(&both).unwrap();
+    assert_eq!(out.len(), 376);
+    let plain = from_hex(PLAIN_HEX);
+    assert_eq!(&out[30..30 + plain.len()], &plain[..]);
+    assert_eq!(decryptor.stats.pes_completed, 1);
+    assert_eq!(decryptor.stats.decrypted_prefixes, 1);
+}
+
 #[test]
 fn media_frame_buffer_uses_u16_length_and_drops_rtcp() {
     let payload: Vec<u8> = (0..7).collect();
