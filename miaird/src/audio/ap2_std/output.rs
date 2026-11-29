@@ -109,6 +109,10 @@ pub async fn run_native_ap2_std(
     // Pause/Resume（真机 450ms 内 6 Pause + 9 Resume，净静音 355ms，听感即
     // 「卡一下」）。Pause 先登记不落地；窗内收到 Resume 则整个吞掉。
     let mut pending_pause: Option<Instant> = None;
+    // 控制腿死活标志：watch sender 被 drop（控制腿结束、媒体腿继续）后
+    // `ctl.changed()` 永远立刻返回 Err——biased select! 会被 ctl 分支无限
+    // 抢占、音频消费饿死（classic 真机 75,601 块被泵丢弃的同型 bug）。
+    let mut ctl_open = true;
     let mut applied_volume: Option<u32> = None;
     // P13 修复：手机在整段投送中通常不发 SetVolume，接收端保持 shairport 默认
     // -24 AirPlay dB（换算输出≈-54.89dB，几乎静音）。建连即下发满音量作为基线，
@@ -135,7 +139,12 @@ pub async fn run_native_ap2_std(
     'main: loop {
         tokio::select! {
             biased;
-            _ = ctl.changed() => {
+            r = ctl.changed(), if ctl_open => {
+                if r.is_err() {
+                    ctl_open = false;
+                    log::info!("输出控制腿已关闭，媒体腿继续（忽略后续输出控制）");
+                    continue;
+                }
                 let state = ctl.borrow().clone();
                 if state.stop {
                     log::info!("标准 AP2 输出收到 Close：TEARDOWN 收尾");
@@ -172,6 +181,8 @@ pub async fn run_native_ap2_std(
                         // Pause 不立即落地：进确认窗（见 PAUSE_DEBOUNCE 注释）。
                         pending_pause = Some(Instant::now());
                     } else {
+                        // 同步本地 paused（漏掉会无限重入 resume → FLUSH 风暴）。
+                        paused = false;
                         log::info!("标准 AP2 恢复");
                         if let Err(e) = session.resume() {
                             log::warn!("标准 AP2 恢复失败: {e}");

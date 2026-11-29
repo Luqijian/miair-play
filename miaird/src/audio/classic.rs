@@ -326,8 +326,12 @@ async fn run_native_classic(
     // 注意：`media.rs` 的组 deadline 门在首块 PCM 之前不供水，所以填充必须
     // 等「第一块到达」才开始（见主循环 chunk 分支），会话启动时就填只会
     // 填到 0ms（真机实测）。
-    // 期间不轮询 ctl：Stop 最多延迟 ~1.5s 响应，可接受。
-    let prebuffer_target = 48_000 * 4 * 3 / 2; // 1.5s @48k 立体声 s16
+    // 期间不轮询 ctl：Stop 最多延迟 ~3s 响应，可接受。
+    // 4s（而非 1.5s）：平板供给长期只有实时的 ~94-99%（pcap 实测 60s 窗
+    // PES 98.7%、WAV 93-95%），缓冲以 ~1-6%/s 净消耗——1.5s 预缓冲 + 6s
+    // 队列在 ~2min 处必然见底（真机 102s 处 2s 静音窗口）。4s + 6s ≈ 10s
+    // 可覆盖 3-5min 的整曲播放。4s 起播延迟对投送音箱场景可接受。
+    let prebuffer_target = 48_000 * 4 * 4; // 4s @48k 立体声 s16
     let mut prebuffer_queue: std::collections::VecDeque<Vec<u8>> = Default::default();
     let mut prebuffering = prebuffer;
 
@@ -339,6 +343,11 @@ async fn run_native_classic(
     // （真机 450ms 内 6 Pause + 9 Resume，净静音 355ms，听感即「卡一下」）。
     // Pause 先登记不落地；窗内收到 Resume 则整个吞掉。
     let mut pending_pause: Option<Instant> = None;
+    // 控制腿死活标志：watch sender 被 drop（控制腿结束、媒体腿继续）后
+    // `ctl.changed()` 会永远立刻返回 Err——不处理的话 biased select! 会被
+    // ctl 分支无限抢占，音频消费饿死（真机 75,601 块被泵丢弃 + 接收端 37 万
+    // 条 FLUSH 风暴，即「丢拍」根因之一）。
+    let mut ctl_open = true;
     let mut first = true;
     let mut sent_frames: u64 = 0;
     let mut applied_volume = ctl.borrow().volume;
@@ -355,7 +364,16 @@ async fn run_native_classic(
     loop {
         tokio::select! {
             biased;
-            _ = ctl.changed() => {
+            r = ctl.changed(), if ctl_open => {
+                if r.is_err() {
+                    // 控制腿已结束（sender dropped）：媒体腿继续放完，之后
+                    // 不再轮询 ctl（否则 biased select! 被 Err 分支无限抢占，
+                    // 音频消费饿死——真机 75,601 块被泵丢弃 + 接收端 37 万条
+                    // FLUSH 风暴的根因之一）。
+                    ctl_open = false;
+                    log::info!("输出控制腿已关闭，媒体腿继续（忽略后续输出控制）");
+                    continue;
+                }
                 let state = ctl.borrow().clone();
                 if state.stop {
                     log::info!("classic 原生输出收到 Close：收尾退出");
@@ -393,6 +411,11 @@ async fn run_native_classic(
                         // Pause 不立即落地：进确认窗（见 PAUSE_DEBOUNCE 注释）。
                         pending_pause = Some(Instant::now());
                     } else {
+                        // 关键：同步本地 paused。漏掉它会让之后任何 ctl 事件
+                        //（含 sender 关闭后的每次 select 轮询，若未加 ctl_open
+                        // 门）都重入 resume 分支 → 无限 FLUSH 风暴（真机接收端
+                        // 374,514 条 FLUSH、每 ~2.5ms 一条）。
+                        paused = false;
                         let gap = paused_at.take().map(|t| t.elapsed()).unwrap_or_default();
                         log::info!("classic RAOP 恢复（原生，暂停 {}ms）", gap.as_millis());
                         // 会话全程由静音保活托住，无需 teardown/reconnect。
@@ -482,12 +505,12 @@ async fn run_native_classic(
                 let Some(chunk) = chunk else { break };
                 if prebuffering {
                     // 首块到达才开始预缓冲：media.rs 的组 deadline 门在首块前
-                    // 不供水，启动即填只会填到 0ms。上限 1.5s（供给慢就带
+                    // 不供水，启动即填只会填到 0ms。上限 4s（供给慢就带
                     // 已有存量直接开送，不做无限等待）。
                     prebuffering = false;
                     let mut buffered = chunk.len();
                     prebuffer_queue.push_back(chunk);
-                    let fill_deadline = Instant::now() + Duration::from_millis(1500);
+                    let fill_deadline = Instant::now() + Duration::from_millis(3000);
                     while buffered < prebuffer_target && Instant::now() < fill_deadline {
                         match tokio::time::timeout(Duration::from_millis(400), pcm_rx.recv()).await
                         {
