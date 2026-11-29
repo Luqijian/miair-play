@@ -250,3 +250,14 @@ WARN miaird::audio::ap2_std::output 标准 AP2 进度下发失败: SET_PARAMETER
 - TV 腿：**第三方 app 版本能力所限，非本项目代码问题**；建议换接收端。
 - 测试：`cargo test --features ap2_std --lib` 147 passed；`--test raop_proto` 2 passed。
 - 提交：`48d7410`→`ce11bc3`→`1d91af7`→`3fd62f4`。
+
+### 10.5 补充：标准 ANNOUNCE 亦被 501 拒绝（2026-11-29 Round 7）
+
+为排除"ANNOUNCE 501 是否也是发送格式问题"（类比 fp-setup 曾因 20 字节 vs 16 字节误判），用**标准明文 SDP**（`a=rtpmap:96 AppleLossless` + `a=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100`，无加密行）打 `rtsp://192.168.50.177:7000/<sid>`：
+
+```
+ANNOUNCE → RTSP/1.0 501 Not Implemented   (Server: AirTunes/220.68)
+logcat: Sender connected (1) → Sender disconnected (0) → video_flush
+```
+
+对比 fp-setup（16 字节即返 142B FPLY M2 正确响应），ANNOUNCE 的 501 是**真实协议级拒绝**，非格式问题。**最终判定：jqssun app 确实不实现标准 RAOP 的 ANNOUNCE 端点，不能作为标准 AirPlay 1 发送端的验证载体。** 结合其无 `fex`/`protovers`/AP2 特征位（非 AP2）、唯一可用私有 et=3 FairPlay v3，以及 SHIELD 无其它接收端可装、GitHub API 限流拉不到替代 APK——TV 腿在本环境无可打通的合格接收端，结论维持 §10.3：以 Shairport4w（标准 RAOP et=1）端到端验证作为 AirPlay 1 兼容性证据。
