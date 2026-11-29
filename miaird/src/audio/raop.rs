@@ -106,6 +106,17 @@ const PACE_STALE: Duration = Duration::from_millis(500);
 /// 两次 write 间隔超过该值视为「流中断」（暂停后恢复），重锚墙钟而不是狂丢帧。
 const PACE_RESUME_GAP: Duration = Duration::from_millis(1000);
 
+/// 连续丢弃这么多包仍不收敛 → 判定节流时钟错锚，重锚墙钟接受现有延迟。
+///
+/// 真机教训（2026-11-29，HyperOS3 平板）：流出现 0.5~1s 的短暂停顿（小于
+/// [`PACE_RESUME_GAP`]，不触发中断重锚）后，接收循环按接收节拍逐包丢弃——
+/// 每丢一包媒体时钟快进 352/44100 ≈ 7.98ms，而下一包恰好 ~8ms 后才到，
+/// 「追赶」速度 == 墙钟速度，滞后永远不收敛，音频被全部丢弃（Zeno 死锁，
+/// 真机表现为无限刷「丢弃过时缓冲帧 N（落后 Xs）」+ 零 RTP 包发出）。
+/// 手机流带有突发冗余能冲出该状态，按实时匀速到达的流则永久静音。
+/// 此时唯一正确的动作是重锚墙钟接受延迟，恢复送流。
+const PACE_REANCHOR_DROPS: u32 = 64;
+
 /// RTSP 连接超时。
 const RTSP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -648,6 +659,7 @@ pub struct RaopSender {
     last_write_at: Option<Instant>,
     paced_samples: u64,
     stale_drops: u64,
+    consecutive_stale_drops: u32,
     sent_frames: u64,
     pcm_frame: [i16; ALAC_FRAME_SAMPLES],
 
@@ -848,6 +860,7 @@ impl RaopSender {
             last_write_at: None,
             paced_samples: 0,
             stale_drops: 0,
+            consecutive_stale_drops: 0,
             sent_frames: 0,
             pcm_frame: [0i16; ALAC_FRAME_SAMPLES],
             last_sync_at: None,
@@ -1201,9 +1214,30 @@ impl RaopSender {
                         );
                     }
                     self.advance_clock_without_send();
+                    // 连续丢包不收敛 → 节流时钟错锚（Zeno 死锁，见
+                    // PACE_REANCHOR_DROPS 注释）：重锚墙钟接受延迟，恢复送流。
+                    self.consecutive_stale_drops += 1;
+                    if self.consecutive_stale_drops >= PACE_REANCHOR_DROPS {
+                        let media_offset = Duration::from_secs_f64(
+                            self.paced_samples as f64 / f64::from(RAOP_SAMPLE_RATE),
+                        );
+                        self.pace_origin = Some(
+                            Instant::now()
+                                .checked_sub(media_offset)
+                                .unwrap_or_else(Instant::now),
+                        );
+                        self.consecutive_stale_drops = 0;
+                        log::info!(
+                            "classic RAOP 节流: 连续丢弃 {} 包仍落后 {:.2}s，重锚墙钟接受延迟",
+                            PACE_REANCHOR_DROPS,
+                            late.as_secs_f32()
+                        );
+                    }
                     continue;
                 }
-                PaceAction::Send => {}
+                PaceAction::Send => {
+                    self.consecutive_stale_drops = 0;
+                }
             }
 
             self.fill_pcm_frame(chunk);
