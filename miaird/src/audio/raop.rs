@@ -1193,7 +1193,31 @@ impl RaopSender {
             }
         }
         self.last_write_at = Some(now);
-        let origin = *self.pace_origin.get_or_insert(now);
+        let mut origin = *self.pace_origin.get_or_insert(now);
+
+        // 真机教训（2026-11-29，HyperOS3 平板投 P13C）：平板侧 PCM 按 MiPlay/WFD
+        // 的节拍成簇到达，簇间存在 0.5~1s 的停顿。停顿期间墙钟照走，恢复后
+        // `due` 落在墙钟之后超过 [`PACE_STALE`]，旧逻辑开始「丢过时帧」——但
+        // 丢包推进媒体时钟的速度恰好等于到达速度（每包 7.98ms），滞后永不
+        // 收敛，内容被成片丢弃（用户听到「电流声、大量丢包、时间错乱」）。
+        // 接收端是单向扬声器，延迟无感知、连续性第一：滞后超阈值时直接重锚
+        // 墙钟接受延迟，绝不为追时钟丢弃音频；`pace_action` 的 Drop 只剩
+        // 「批量内部极端积压」的兜底语义。
+        {
+            let media_offset = Duration::from_secs_f64(
+                self.paced_samples as f64 / f64::from(RAOP_SAMPLE_RATE),
+            );
+            let due = origin + media_offset;
+            let lag = now.saturating_duration_since(due);
+            if lag > PACE_STALE {
+                origin = now.checked_sub(media_offset).unwrap_or(now);
+                self.pace_origin = Some(origin);
+                log::info!(
+                    "classic RAOP 节流: 流滞后 {}ms，重锚墙钟接受延迟（不丢帧）",
+                    lag.as_millis()
+                );
+            }
+        }
 
         let mut offset = 0usize;
         while offset < pcm_s16le_stereo_44k.len() {
