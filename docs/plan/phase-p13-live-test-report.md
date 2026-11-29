@@ -277,3 +277,5 @@ classic RAOP 输出结束: ... SETUP .../stream 返回 HTTP 400 Bad Request（bo
 - 手探（带完整 `Client-Instance`/`DACP-ID`/`Active-Remote` 头）对该服务器 ANNOUNCE 恒返回非标状态行 `RTSP/1.0 2419075440`（`Connection: close`），SETUP 四种 Transport 变体（UDP no-interleaved / UDP server_port / TCP interleaved / UDP plain）**全部 400**。
 
 **最终判定（TV 腿）**：本环境两台可用 TV 侧接收端均无法完成标准 RAOP 会话建立——SHIELD jqssun 是私有 `et=3` FairPlay v3（ANNOUNCE 501）；`横塘的电视` aircast 是 shairport 派生怪实现（ANNOUNCE 200 但 SETUP 恒 400）。无替代接收端 APK，GitHub/codeload 网络受限拉不到源码分析。**TV 腿在本环境无合格标准 RAOP 接收端可用；AirPlay 1 兼容性以 Shairport4w（标准 RAOP et=1）端到端验证结果为准。** 为让 aircast 出声需逆向其非标 RTSP/SETUP 细节，属偏离"标准 AirPlay1+2 兼容"目标的糊弄动作，不做。
+
+**补充：SETUP 路径假设亦被证伪**。曾假设 aircast 要求 SETUP 复用 ANNOUNCE 会话 URL（`/{session_id}`）而非 `/stream`，遂临时加诊断开关 `MIAIR_RAOP_SETUP_SESSION_URL=1` 实测：`SETUP rtsp://192.168.50.50:47000/2845736947`（会话路径）**仍返回 HTTP 400 Bad Request**。即 aircast 对 `/stream` 与 `/{session_id}` 两种路径、四种 Transport 变体（UDP no-interleaved / UDP server_port / TCP interleaved / UDP plain）、有/无 et=1 加密全部拒绝 SETUP，仅 ANNOUNCE 恒 200。TV 腿到此穷举完毕、正式结案（诊断开关已撤销）。
