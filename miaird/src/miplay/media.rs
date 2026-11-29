@@ -376,8 +376,9 @@ impl TsDecryptor {
     }
 }
 
-fn write_wav_header(file: &mut File, data_bytes: u32, sample_rate: u32) -> std::io::Result<()> {
+fn write_wav_header(file: &mut File, data_bytes: u32) -> std::io::Result<()> {
     let channels: u16 = 2;
+    let sample_rate: u32 = 48_000;
     let bits: u16 = 16;
     let block_align = channels * bits / 8;
     let byte_rate = sample_rate * block_align as u32;
@@ -443,17 +444,6 @@ impl FfmpegDecoder {
         // P13 多设备同步：组时间线成员；`Some` 时首个音频块按组截止时刻释放。
         group: Option<crate::miplay::group::GroupMember>,
     ) -> MediaResult<Self> {
-        // 解码输出采样率按目标协议选择：
-        // * `classic://`（RAOP）接收端按 SDP `sr=44100` 期望 44.1k，且
-        //   `raop.rs` 的节流器以 44100 帧/s 为媒体时钟——喂 48k 会让节流
-        //   基准与内容速率长期错位（真机：平板投 P13C 电流声/丢包/时间错乱），
-        //   必须在解码侧重采样到 44.1k。
-        // * AP2 原生就是 48k，保持不变。
-        // * `auto://` 运行时才定协议，保持 48k（legacy ap2 路径自带重采样）。
-        let pcm_rate: u32 = match ap2_target {
-            Some(t) if t.starts_with("classic://") => 44_100,
-            _ => 48_000,
-        };
         let mut child = Command::new(ffmpeg)
             .args([
                 "-hide_banner", "-loglevel", "error",
@@ -461,7 +451,7 @@ impl FfmpegDecoder {
                 "-flags", "low_delay", "-probesize", "4096", "-analyzeduration", "0",
                 "-fflags", "+nobuffer", "-max_delay", "0",
                 "-i", "pipe:0",
-                "-vn", "-acodec", "pcm_s16le", "-ar", &pcm_rate.to_string(), "-ac", "2",
+                "-vn", "-acodec", "pcm_s16le", "-ar", "48000", "-ac", "2",
                 "-f", "s16le", "pipe:1",
             ])
             .stdin(Stdio::piped())
@@ -654,7 +644,7 @@ impl FfmpegDecoder {
             }
             // drop sender → AP2 任务收到 EOF 后发 TEARDOWN 并收尾
             drop(ap2_tx.take());
-            let _ = write_wav_header(&mut wav, data_bytes, pcm_rate);
+            let _ = write_wav_header(&mut wav, data_bytes);
             log::info!("MiPlay PCM 捕获收尾: {}B 音频数据", data_bytes);
         });
 
