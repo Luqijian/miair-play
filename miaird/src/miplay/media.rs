@@ -29,9 +29,14 @@ pub const ENCRYPT_PREFIX: usize = 256;
 pub const AES_BLOCK_LEN: usize = 16;
 pub const PCM_READ_SIZE: usize = 48_000 * 2 * 2 / 50;
 
-/// PCM → AP2 发送队列上限。每块 20ms，24 块 = 480ms；接收端会排空并只保留
-/// 最新约 150ms，因此稳态端到端延迟被钉在几百毫秒而不是数秒。
-const AP2_QUEUE_CAPACITY: usize = 24;
+/// PCM → 输出任务的队列上限。每块 PCM_READ_SIZE=3840B=20ms(48k)，300 块 = 6s。
+///
+/// 历史教训（2026-11-29 真机「很卡顿」）：曾设 24（480ms）——平板经 WiFi 以
+/// 突发形态送 TS，任何 >480ms 的突发都会把队列打满；泵 `try_send` 满则丢
+/// **新**块，造成周期性内容空洞。而 PCM 捕获 WAV 写在丢弃点之前，速率看似
+/// 正常、极具迷惑性。改 300：吸收真实网络突发，端到端延迟上限被容量封顶
+/// （突发耗尽后队列自然回落），sink 场景连续性 > 低延迟。
+const AP2_QUEUE_CAPACITY: usize = 300;
 static FULL_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 type MediaResult<T> = Result<T, String>;
@@ -633,9 +638,15 @@ impl FfmpegDecoder {
                                     ap2_tx = None;
                                 }
                                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                                    // 接收端按实时节奏播放，队列已满说明上游突发；
-                                    // 丢弃新块由 AP2 任务排空旧块并快进，绝不阻塞解码链路。
-                                    FULL_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    // 队列满说明上游突发超出缓冲；丢弃新块由输出任务
+                                    // 按实时排空，绝不阻塞解码链路。丢的是内容——必须
+                                    // 可观测（2026-11-29 真机「卡顿」根因曾被静默吞掉）。
+                                    let drops = FULL_DROPS
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                        + 1;
+                                    if drops % 50 == 1 {
+                                        log::warn!("PCM 队列满，丢弃第 {drops} 块（突发超出输出缓冲）");
+                                    }
                                 }
                             }
                         }
