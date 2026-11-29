@@ -136,3 +136,11 @@ SHIELD TV（Android 11，192.168.50.177）安装 `io.github.jqssun.airplay` v0.0
 - **classic RAOP 节流 Zeno 死锁**（平板实际投送时发现）：`raop.rs::pace_action` 的 Drop 路径按接收节拍逐包快进媒体时钟（每包 352/44100≈7.98ms），而流按实时匀速到达时下一包恰好 ~8ms 后才到——**追赶速度==墙钟速度，滞后永不收敛**。流出现 <1s 的停顿（小于 `PACE_RESUME_GAP=1s`，不触发中断重锚）即进入该死锁：无限刷「丢弃过时缓冲帧 N（落后 Xs）」、**RTP 零发出**（tcpdump 证实）、接收端静音。手机流带突发冗余能冲出该状态（此前手机验收全过），按实时到达的平板流则永久静音。修复：连续丢弃 64 包（`PACE_REANCHOR_DROPS`，≈0.5s 媒体时间）仍不收敛 → 重锚墙钟接受现有延迟恢复送流；瞬态囤积（快于实时到达）仍按原逻辑丢弃。提交 `8f8d740`。
 - **平板实际投送验收（P13C → Shairport4w）**：平板控制中心选 P13C → 小米音乐 `state=PLAYING` → RAOP 会话全通（ANNOUNCE/SETUP/RECORD 200、同步误差 1308µs、`首帧已发送 seq=1`、sync ts 每秒 +44100 递增）→ **Windows 渲染端点 `IAudioMeterInformation` 峰值 0.42~0.57 持续非零**（此前恒 0.000000）。修复后日志形态：偶发停顿（落后 0.5~0.6s）→ `连续丢弃 64 包仍落后 0.5s，重锚墙钟接受延迟` → 恢复连续送流，`outputAlive=1`、`lastOutputSecondsAgo=0`。
 - **环境注**：验收时 DELL U2723QX 的 HDMI 音频端点已不在 ACTIVE 列表（显示器休眠/切源），Windows 默认渲染设备为 Steam Streaming Speakers，Shairport4w（WAVE_MAPPER=默认设备）的 PCM 实际送达该端点（峰值非零即证据）。物理听感依赖显示器音频端点恢复 ACTIVE。
+
+### 6.8 平板投送音频「电流声/大量丢包/时间错乱」修复（2026-11-29，提交 `6dcef75`(回滚)、`ad9c500`、`9ea2f87`）
+
+- **双重重采样回归（已回滚）**：曾假设 48k PCM 直接喂 44.1k 节流器是 lag 根因，加 `-ar 44100`（`6dcef75`）后音高/时间偏 8.4%——**`audio/mod.rs:114 Resampler`（48k→44.1k 线性插值，跨 chunk 保持相位）已在 classic.rs 原生路径（:438 `resampler.feed(&chunk)`）做转换**，再喂 44.1k 会双重重采样。`ad9c500` 回滚；classic 腿的正确输入就是 48k。
+- **滞后即丢帧（主修，`9ea2f87`）**：平板 PCM 按 MiPlay/WFD 节拍成簇到达、簇间停顿 0.5~1s。旧逻辑停顿恢复后按「过时」丢帧，而丢包推进媒体时钟速度==到达速度 → 永不收敛 → 成片丢内容（电流声/丢包/时间错乱的直接来源）。修复：`write_frames` 批量开头算 `lag = now - (origin + media_offset)`，`lag > PACE_STALE(500ms)` → 重锚 origin 接受延迟 + 日志「流滞后 Xms，重锚墙钟接受延迟（不丢帧）」。接收端是单向扬声器，延迟无感知、连续性第一。
+- **环境根因①：/tmp tmpfs 满**。26 个 PCM 捕获 WAV（1.8G）把 1.9G tmpfs 吃满 → 新投送 `MiPlay WFD 会话结束: No space left on device (os error 28)` 即死（OpenDevice 后会话秒退、无任何输出）。清理 `/tmp/miair-data/capture-*.wav` 后恢复。**教训：长会话调试后必须清 `/tmp/miair-data`；该目录是调试产物非数据。**
+- **环境根因②：Shairport4w waveOut 绑定过期默认设备**。显示器休眠时 DELL U2723QX 端点从 ACTIVE 列表消失又回来，Shairport4w 早已 `waveOutOpen(WAVE_MAPPER)` 的句柄指向消失时的设备 → 解码正常（CPU 2%）但渲染零输出（端点峰值全 0）。**重启 Shairport4w 进程即恢复**（waveOut 重新绑当前默认设备）。判别方法：`[AllPeaks]::Read()` 全 0 但 Shairport4w CPU 在涨 → 重启接收端。
+- **修复后验收（决定性）**：平板投 P13C + 小米音乐 PLAYING → DELL U2723QX 端点峰值连续采样 `0.35/0.58/0.24/0.43/0.32`（此前全 0）；60s 统计：丢弃 8 包（0.1%，8ms 单包级）、重锚 17 次（不丢帧）、sync 每秒 1 条、`outputAlive=1`。电流声/成片丢包/时间错乱消除；间歇咔哒（单包丢弃 0.1%）属 WFD 抖动残留，可接受。

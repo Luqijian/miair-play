@@ -301,3 +301,13 @@ classic RAOP 节流: 连续丢弃 64 包仍落后 0.62s，重锚墙钟接受延�
 /api/health {"ok":true,...,"sessions":1,"outputAlive":1,"lastOutputSecondsAgo":0}
 ```
 Windows `IAudioMeterInformation` 渲染端点峰值连续采样：`0.418928 → 0.559910 → 0.488613 → 0.500998 → 0.570766 → 0.510570`（此前恒 0.000000）——**平板 → miaird(P13C) → Shairport4w → Windows 渲染端点全链路真实音频信号确认**。手机回归 sanity 正常。环境注：验收时 DELL 显示器 HDMI 音频端点不在 ACTIVE 列表（显示器休眠），PCM 送达 Windows 默认设备 Steam Streaming Speakers；物理听感需显示器音频端点恢复 ACTIVE。
+
+### 10.8 平板投送「电流声/大量丢包/时间错乱」修复与终验收（2026-11-29，提交 `ad9c500`、`9ea2f87`）
+
+用户反馈平板投送音频有电流声、大量丢包、时间错乱。排查与修复三层：
+
+1. **双重重采样回归（证伪并回滚）**：`-ar 44100` 试验（`6dcef75`）导致音高/时长偏 8.4% —— `audio/mod.rs Resampler`（48k→44.1k）已在 classic 原生路径工作，重复转换所致，`ad9c500` 回滚。教训：**classic 腿输入约定为 48k**，重采样由 `Resampler` 负责。
+2. **滞后丢帧机制（主修，`9ea2f87`）**：平板 PCM 成簇到达、簇间停顿 0.5~1s；旧节流把停顿后的帧按「过时」丢弃，丢弃推进媒体时钟的速度==到达速度 → 永不收敛 → 成片丢内容。修复：批量开头 `lag>500ms` 即重锚墙钟接受延迟（不丢帧）。
+3. **环境两根因**：①`/tmp` tmpfs 被 26 个 PCM 捕获 WAV（1.8G）吃满 → 新投送 `No space left on device (os error 28)` 会话即死；清理后恢复（**教训：`/tmp/miair-data` 是调试产物，长会话后必清**）。②Shairport4w 的 `waveOutOpen(WAVE_MAPPER)` 句柄绑定显示器休眠前消失的旧默认设备 → 解码正常但渲染零输出；重启进程重绑即恢复（判别：端点峰值全 0 但接收端 CPU 在涨）。
+
+**终验收**：平板投 P13C，小米音乐 PLAYING → DELL U2723QX 端点峰值连续 `0.35/0.58/0.24/0.43/0.32`；60s 统计丢弃 8 包（0.1% 单包级）、重锚 17 次（不丢帧）、sync 每秒 1 条、health ok。电流声/成片丢包/时间错乱消除。
