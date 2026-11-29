@@ -456,15 +456,20 @@ fn default_app_frame_handler(
     }
 }
 
-/// 控制通道 KCP 帧处理：30B 握手回显 + kind 0x81 加密认证响应。
+/// 控制通道 KCP 帧处理：`0101ffff` 握手回显（长度不限，手机 30B / 平板 54B）+ kind 0x81 加密认证响应。
 fn control_frame_handler(
     frame: Vec<u8>,
     peer: &SocketAddr,
     identity: &SpeakerIdentity,
     st: &mut ServerState,
 ) -> Vec<Vec<u8>> {
-    if frame.len() == 30 && frame[..4] == *b"\x01\x01\xff\xff" {
-        info!("控制通道握手 30B，回显");
+    // P13 真机教训（2026-11-29，HyperOS3 平板）：握手长度不能写死 30B——
+    // Mi 10 Pro（MIUI）发 30B，Xiaomi Pad 6 Pro（HyperOS3 / OS3.0.7.0）发
+    // 54B（`0101ffff 0000002e 0000010000000000 0000240003...`，多带 negotiate
+    // 参数段）。两者 4B 头相同、语义一致，都只需原样回显；写死 30B 会让平板
+    // 的握手被静默丢弃 → 控制通道不建立 → picker 永远列不出设备。
+    if frame.len() >= 8 && frame[..4] == *b"\x01\x01\xff\xff" {
+        info!("控制通道握手 {}B，回显", frame.len());
         return vec![frame];
     }
     if frame[0] == 0x81 && frame.len() > 36 {
@@ -786,6 +791,25 @@ mod tests {
         frame.resize(30, 0);
         let responses = control_frame_handler(frame.clone(), &peer, &identity, &mut st);
         assert_eq!(responses, vec![frame]);
+    }
+
+    /// HyperOS3 平板（Xiaomi Pad 6 Pro, OS3.0.7.0）的握手是 54B 变体
+    ///（`0101ffff 0000002e ...`，比手机的 30B 多带 negotiate 参数段）。
+    /// 长度写死 30B 时平板握手被静默丢弃 → picker 永远列不出设备（真机复现）。
+    #[test]
+    fn control_handshake_54b_tablet_variant_echoed() {
+        let identity = test_identity();
+        let mut st = empty_state();
+        let peer: SocketAddr = "192.168.50.25:54179".parse().unwrap();
+        let frame: Vec<u8> = "0101ffff0000002e0000010000000000002400030000000000040000011200030001000000040000000100030002000000040000ff00"
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(2)
+            .map(|p| u8::from_str_radix(p.iter().collect::<String>().as_str(), 16).unwrap())
+            .collect();
+        assert_eq!(frame.len(), 54);
+        let responses = control_frame_handler(frame.clone(), &peer, &identity, &mut st);
+        assert_eq!(responses, vec![frame], "54B 平板握手必须原样回显");
     }
 
     /// 多条物理连接各交付不同 control_key 时，必须逐个试密钥而非取 HashMap 随机一个。
