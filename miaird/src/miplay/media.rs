@@ -482,9 +482,13 @@ impl FfmpegDecoder {
         // 时只落 WAV（P3 行为不变）。
         // 队列必须有界：无界 channel 会把上游突发全部堆起来，按 43.07 帧/s
         // 实时消化，形成几秒固定延迟。AP2 任务会排空队列并只保留最新一段。
-        // 输出任务是否启用启动预缓冲：多成员组是首帧对齐开环同步，单独给
-        // classic 成员加启动延迟会破坏组内对齐，故仅单成员会话预缓冲。
-        let prebuffer = group.is_none();
+        // 输出任务是否启用启动预缓冲：按组内当前成员数判断——多成员组是
+        // 首帧对齐开环同步，单独给 classic 成员加启动延迟会破坏组内对齐，
+        // 故仅单成员会话预缓冲（WFD 会话在媒体流到达前已全部 join）。
+        let prebuffer = group
+            .as_ref()
+            .map(|m| crate::miplay::group::member_count(&m.key) <= 1)
+            .unwrap_or(true);
         let mut ap2_tx: Option<tokio::sync::mpsc::Sender<Vec<u8>>> = None;
         let mut ap2_task: Option<tokio::task::JoinHandle<()>> = None;
         if let Some(target) = ap2_target {

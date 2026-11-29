@@ -343,6 +343,14 @@ pub fn deadline_from(at_us: i64, value_us: i64) -> i64 {
     at_us + value_us.clamp(0, MAX_LEAD_US)
 }
 
+/// 组当前成员数（组不存在则为 0）。
+///
+/// 用于输出任务选择启动策略：仅单成员会话才启用「预缓冲」类会改变
+/// 首帧时刻的行为（多成员组是首帧对齐开环同步，见 `media.rs`）。
+pub fn member_count(key: &str) -> usize {
+    lock().get(key).map(|g| g.members.len()).unwrap_or(0)
+}
+
 /// 成员加入组（幂等）。
 pub fn join(key: &str, member: &str) {
     let now = now_us();
