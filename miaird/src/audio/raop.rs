@@ -100,7 +100,12 @@ const SYNC_INTERVAL: Duration = Duration::from_secs(1);
 /// 音频节流：按「已发送采样数 vs 墙钟」派发，领先这么多就 sleep。
 const PACE_LEAD: Duration = Duration::from_millis(50);
 
-/// 音频节流：落后超过该阈值就丢弃过时帧（手机缓冲突发/握手期间囤积）。
+/// 音频节流：落后超过该阈值就丢弃过时帧（手机缓冲突发/握手期间囤积的旧音频）。
+///
+/// 注意：`write_frames` 批量入口的重锚阈值是 [`PACE_STALE`] 减去
+/// [`PACE_LEAD`]（与逐包 due 的 lead 对齐），保证逐包 Drop 在正常批量边界
+/// 不可达，只剩「极端积压」兜底语义——否则两阈值之间的死区会让 Drop 以
+/// 到达速度空转（Zeno），成片丢内容（2026-11-29 平板真机实测）。
 const PACE_STALE: Duration = Duration::from_millis(500);
 
 /// 两次 write 间隔超过该值视为「流中断」（暂停后恢复），重锚墙钟而不是狂丢帧。
@@ -1130,7 +1135,8 @@ impl RaopSender {
     ///
     /// 返回 `Some(需要 sleep 的时长)` 表示该帧应延迟发送，`None` 表示立刻发。
     /// 落后超过 [`PACE_STALE`] 时返回 [`PaceAction::Drop`]，由调用方丢弃该帧
-    /// 并让 RTP 时间戳快进（手机缓冲突发/握手期间囤积的旧音频）。
+    /// 并让 RTP 时间戳快进（兜底语义；正常情况下批量入口的重锚——阈值
+    /// `[PACE_STALE] - [PACE_LEAD]`——已把可能触发 Drop 的滞后全部消化）。
     fn pace_action(&self, origin: Instant) -> PaceAction {
         let media_offset = Duration::from_secs_f64(
             self.paced_samples as f64 / f64::from(RAOP_SAMPLE_RATE),
@@ -1209,7 +1215,14 @@ impl RaopSender {
             );
             let due = origin + media_offset;
             let lag = now.saturating_duration_since(due);
-            if lag > PACE_STALE {
+            // 阈值必须与 `pace_action` 的逐包判定对齐：pace_action 的 due 减了
+            // [`PACE_LEAD`]，若这里仍用不带 lead 的 [`PACE_STALE`]，就会出现
+            // 「批量 lag 在 (450ms, 500ms] 的死区」——批量检查不重锚、逐包
+            // lateness 却已 >500ms 触发 Drop，而 Drop 推进媒体时钟的速度恰好
+            // 等于到达速度，滞后不收敛，成片丢内容（真机 2026-11-29 实测
+            // 6.3s 内丢弃 50 包、每次 Drop 都报「落后 0.50s」）。对齐后
+            // 任何会触发逐包 Drop 的滞后都会先在这里被重锚消化。
+            if lag > PACE_STALE.saturating_sub(PACE_LEAD) {
                 origin = now.checked_sub(media_offset).unwrap_or(now);
                 self.pace_origin = Some(origin);
                 log::info!(

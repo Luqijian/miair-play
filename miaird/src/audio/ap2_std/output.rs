@@ -105,6 +105,10 @@ pub async fn run_native_ap2_std(
     let mut resampler = Resampler::new();
     let mut pending = Vec::<u8>::new();
     let mut paused = false;
+    // 暂停确认窗（`crate::audio::PAUSE_DEBOUNCE`）：平板 UI 会在 <500ms 内连发
+    // Pause/Resume（真机 450ms 内 6 Pause + 9 Resume，净静音 355ms，听感即
+    // 「卡一下」）。Pause 先登记不落地；窗内收到 Resume 则整个吞掉。
+    let mut pending_pause: Option<Instant> = None;
     let mut applied_volume: Option<u32> = None;
     // P13 修复：手机在整段投送中通常不发 SetVolume，接收端保持 shairport 默认
     // -24 AirPlay dB（换算输出≈-54.89dB，几乎静音）。建连即下发满音量作为基线，
@@ -147,13 +151,26 @@ pub async fn run_native_ap2_std(
                         }
                     }
                 }
-                if state.paused != paused {
-                    paused = state.paused;
-                    if paused {
-                        log::info!("标准 AP2 暂停（FLUSH 保留流）");
+                if let Some(t0) = pending_pause {
+                    // 确认窗开着：Resume → 整个吞掉；窗过则兜底落地。
+                    if !state.paused {
+                        pending_pause = None;
+                        log::info!(
+                            "暂停抖动已吞掉（确认窗 {}ms 内收到 Resume，无静音缺口）",
+                            crate::audio::PAUSE_DEBOUNCE.as_millis()
+                        );
+                    } else if t0.elapsed() >= crate::audio::PAUSE_DEBOUNCE {
+                        pending_pause = None;
+                        paused = true;
+                        log::info!("标准 AP2 暂停（FLUSH 保留流；确认窗已过）");
                         if let Err(e) = session.pause().await {
                             log::warn!("标准 AP2 FLUSH 失败: {e}");
                         }
+                    }
+                } else if state.paused != paused {
+                    if state.paused {
+                        // Pause 不立即落地：进确认窗（见 PAUSE_DEBOUNCE 注释）。
+                        pending_pause = Some(Instant::now());
                     } else {
                         log::info!("标准 AP2 恢复");
                         if let Err(e) = session.resume() {
@@ -170,6 +187,17 @@ pub async fn run_native_ap2_std(
                     // （shairport AP2 在 Flushed 阶段本就丢弃音频包），保活意义由 PTP
                     // 时钟与 RECORD 会话维持，因此这里不再发帧，避免每 100ms 一条 warn。
                     continue;
+                }
+                if let Some(t0) = pending_pause {
+                    // 确认窗已过仍无 Resume → 真暂停，落地。
+                    if t0.elapsed() >= crate::audio::PAUSE_DEBOUNCE {
+                        pending_pause = None;
+                        paused = true;
+                        log::info!("标准 AP2 暂停（FLUSH 保留流；确认窗已过）");
+                        if let Err(e) = session.pause().await {
+                            log::warn!("标准 AP2 FLUSH 失败: {e}");
+                        }
+                    }
                 }
             }
             _ = meta_tick.tick() => {

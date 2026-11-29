@@ -153,3 +153,11 @@ SHIELD TV（Android 11，192.168.50.177）安装 `io.github.jqssun.airplay` v0.0
 - **classic 单成员启动预缓冲（`b61e89e`→`8a5bda8`→`152fd7e` 三轮迭代）**：供给停顿 >500ms 时 6s 队列只在有存量时才兜得住，启动即无余量。预缓冲 1.5s 仅在组内成员数 ≤1 时启用（组同步是首帧对齐开环，单独给 classic 成员加启动延迟会破坏组内对齐）。三轮教训：①启动即填失败——`media.rs` 组 deadline 门在首块 PCM 前不供水，填到 0ms（`预缓冲 0ms 后开始送流`）；②门控不能用 `group.is_none()`（wfd 恒传 `Some(GroupMember)`），改 `group::member_count(key)<=1`；③**填充必须等第一块到达才开始**（chunk arm 内 `prebuffering` 分支，上限 1.5s）。
 - **真机验收（`152fd7e`，平板投 P13C）**：日志 `classic RAOP 预缓冲 1512ms 后开始送流（目标 1500ms）` → `首帧已发送 seq=1`。90s 窗口：queue-full=0、Pause flap=0、重锚 8 次（不丢帧）、单包丢弃 3；DELL U2723QX 峰值 0.287 持续。对比修复前（9 重锚/min + 队列静默丢块风暴）显著改善。
 - 残留：重锚 ~5-6/min 属平板供给结构性停顿（平均速率≈实时，停顿消耗预缓冲后触发重锚；重锚不丢帧、理论上无听感），单包丢弃 ~2-4/min（每次 8ms，轻度咔哒）。若仍可闻，下一杠杆是动态 pace origin（供给快进时回退 origin 回补缓冲）而非继续加大静态缓冲。
+
+### 6.10 听感卡顿第三轮修复：pace 死区 + 暂停抖动 debounce（2026-11-29）
+
+用户复听反馈「仍然卡顿」（m06180）。本轮用 **200ms 粒度端点峰值采样（`.tmp/PeakSample.cs`）与日志事件时间戳关联**，把每次听感卡顿定位到具体事件：
+
+- **根因①：pace 判定死区（成片丢内容）**。`write_frames` 批量入口重锚检查用不带 `PACE_LEAD` 的 `lag > PACE_STALE(500ms)`，而逐包 `pace_action` 的 due 已提前 `PACE_LEAD(50ms)`——批量 lag ∈ (450ms, 500ms] 时批量不重锚、逐包却全部 Drop。Drop 按到达节拍推进媒体时钟（≈7.98ms/包），滞后永不收敛（Zeno），真机实测 **6.3s 内丢弃 50 包 ≈ 400ms 内容被销毁**（11:58:21「丢弃过时缓冲帧 1」→ 11:58:27「丢弃过时缓冲帧 51」）。修复：批量阈值对齐为 `lag > PACE_STALE - PACE_LEAD`，Drop 退化为兜底语义。
+- **根因②：平板 UI Pause/Resume 抖动**。450ms 内 6×Pause + 9×Resume，旧逻辑每次 Pause 立即停送帧 → 净静音 355ms。修复：输出任务侧 300ms 确认窗（`audio::PAUSE_DEBOUNCE`）——Pause 只登记 `pending_pause`，窗内 Resume 整个吞掉（日志「暂停抖动已吞掉…无静音缺口」），窗过由 pause_tick 落地。`classic.rs` 原生路径与 `ap2_std/output.rs` 同构；子进程路径（MIAIR_CLASSIC_NATIVE=1 时不用）不改。
+- **真机验收（平板投 P13C，75s 关联采样）**：`丢弃过时缓冲帧` **0 条**（修复前 50 条/6.3s）；Pause 风暴 5×Pause→Resume 全部被吞（日志「暂停抖动已吞掉」）；播放窗口 200ms 粒度峰值采样 **0 个归零样本**（峰值最高 0.99987），唯一零段是投送开始前 18s；重锚 4 次（lag 456–504ms，全部走重锚不丢帧）；同步误差 787µs；镜像 `b5d1a29da76e`。

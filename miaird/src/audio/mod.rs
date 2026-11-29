@@ -44,6 +44,11 @@ pub const SAMPLES_PER_FRAME: u32 = 1024;
 pub const SAMPLE_RATE: u32 = 44_100;
 pub const BYTES_PER_FRAME: usize = (SAMPLES_PER_FRAME as usize) * 4;
 
+/// 暂停确认窗：平板/手机 UI 会在 <500ms 内连发 Pause/Resume（真机 2026-11-29
+/// 观测 450ms 内 6 Pause + 9 Resume，净静音 355ms，听感即「卡一下」）。
+/// 输出任务把 Pause 延迟本窗落地；窗内出现 Resume 则整个吞掉，无静音缺口。
+pub const PAUSE_DEBOUNCE: Duration = Duration::from_millis(300);
+
 /// P9/S1-03+S1-04：每实例输出控制（音量/暂停/恢复/停止）。
 ///
 /// 控制层（control.rs）持 `OutputCtl` 写入；输出任务（run_ap2/classic_output）

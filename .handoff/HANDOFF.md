@@ -193,6 +193,14 @@ cd /e/Project/miair_play/webui && npm run build
 - **验收（90s，平板投 P13C）**：Pause flap=0、queue-full=0、重锚 8 次（不丢帧）、单包丢弃 3 次（8ms 级）、DELL U2723QX 峰值 0.287 持续。详见 `docs/plan/phase-p13-record.md` §6.9 / `phase-p13-live-test-report.md` §10.9。
 - 残留：重锚 ~5-6/min 属平板供给结构性停顿（重锚不丢帧）；若复听仍可闻，下一杠杆是动态 pace origin（供给快进时回退 origin 回补缓冲）。
 
+## 4.7 听感卡顿第三轮修复：pace 死区 + 暂停抖动 debounce（2026-11-29）
+
+> 用户复听「仍然卡顿」（m06180）。方法：200ms 粒度端点峰值采样（`.tmp/PeakSample.cs`）与日志事件时间戳关联。提交见 §6.10。
+
+- **pace 判定死区**：批量重锚阈值（无 `PACE_LEAD`）与逐包 Drop 阈值（有 `PACE_LEAD`）差 50ms，滞后 ∈ (450,500]ms 时成片丢帧——真机 6.3s 丢 50 包 ≈ 400ms 内容。修复 `raop.rs` 批量阈值对齐 `PACE_STALE - PACE_LEAD`。
+- **暂停抖动**：平板 UI 450ms 内 6×Pause+9×Resume，旧逻辑每次 Pause 立即静音 355ms。修复：输出任务侧 `audio::PAUSE_DEBOUNCE=300ms` 确认窗，窗内 Resume 吞掉（`classic.rs` 原生路径 + `ap2_std/output.rs` 同构）。
+- **验收**：`丢弃过时缓冲帧`=0；Pause 风暴全部被吞；播放窗口峰值采样 0 归零（峰值 0.99987）；重锚 4 次不丢帧；同步 787µs。详见 `docs/plan/phase-p13-record.md` §6.10 / `phase-p13-live-test-report.md` §10.10。
+
 ## 5. 关键决策与约束（勿推翻）
 
 ### 用户已批准决策（m00958）

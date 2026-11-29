@@ -335,6 +335,10 @@ async fn run_native_classic(
     let mut pending: Vec<u8> = Vec::new();
     let mut paused = false;
     let mut paused_at: Option<Instant> = None;
+    // 暂停确认窗（`PAUSE_DEBOUNCE`）：平板 UI 会在 <500ms 内连发 Pause/Resume
+    // （真机 450ms 内 6 Pause + 9 Resume，净静音 355ms，听感即「卡一下」）。
+    // Pause 先登记不落地；窗内收到 Resume 则整个吞掉。
+    let mut pending_pause: Option<Instant> = None;
     let mut first = true;
     let mut sent_frames: u64 = 0;
     let mut applied_volume = ctl.borrow().volume;
@@ -368,11 +372,26 @@ async fn run_native_classic(
                         }
                     }
                 }
-                if state.paused != paused {
-                    paused = state.paused;
-                    if paused {
+                if let Some(t0) = pending_pause {
+                    // 确认窗开着：Resume → 整个吞掉（无静音缺口）；窗内重复
+                    // Pause 忽略（已在窗内）；窗过则兜底落地（chunk 侧也可能
+                    // 停住，ctl 分支只在这一刻能收到 changed）。
+                    if !state.paused {
+                        pending_pause = None;
+                        log::info!(
+                            "暂停抖动已吞掉（确认窗 {}ms 内收到 Resume，无静音缺口）",
+                            super::PAUSE_DEBOUNCE.as_millis()
+                        );
+                    } else if t0.elapsed() >= super::PAUSE_DEBOUNCE {
+                        pending_pause = None;
+                        paused = true;
                         paused_at = Some(Instant::now());
-                        log::info!("classic RAOP 暂停（原生：停送帧，会话保持）");
+                        log::info!("classic RAOP 暂停（原生：停送帧，会话保持；确认窗已过）");
+                    }
+                } else if state.paused != paused {
+                    if state.paused {
+                        // Pause 不立即落地：进确认窗（见 PAUSE_DEBOUNCE 注释）。
+                        pending_pause = Some(Instant::now());
                     } else {
                         let gap = paused_at.take().map(|t| t.elapsed()).unwrap_or_default();
                         log::info!("classic RAOP 恢复（原生，暂停 {}ms）", gap.as_millis());
@@ -395,6 +414,14 @@ async fn run_native_classic(
                     let silence = vec![0u8; NATIVE_SILENCE_BYTES];
                     if let Err(e) = sender.write_frames(&silence).await {
                         log::warn!("原生 RAOP 暂停保活发送失败: {e}");
+                    }
+                } else if let Some(t0) = pending_pause {
+                    // 确认窗已过仍无 Resume → 真暂停，落地。
+                    if t0.elapsed() >= super::PAUSE_DEBOUNCE {
+                        pending_pause = None;
+                        paused = true;
+                        paused_at = Some(Instant::now());
+                        log::info!("classic RAOP 暂停（原生：停送帧，会话保持；确认窗已过）");
                     }
                 }
             }
