@@ -20,7 +20,7 @@
 | 起播延迟 6.7s→~4.3s（单成员跳过组门 + 预缓冲 1.5s） | `2eb1a23` |
 | 「很难建立连接」：PCM 捕获 ENOSPC 秒死会话 | `c7cef80` |
 
-## 1. WebUI「又不能用了」— 本轮修复（待提交）
+## 1. WebUI「又不能用了」— 本轮已修复（提交 `0f1cee6`）
 
 三个独立根因，叠加表现为 **页面能打开但设备页空白、目标全离线**：
 
@@ -32,7 +32,8 @@
 
 ### 1.1 仍需做
 
-- [ ] **提交上述 WebUI/发现修复**（`lyra/server.rs`、`discovery/airplay_names.rs`、`web/mod.rs` 三个文件尚未 commit）+ 写入 record/HANDOFF。
+- [x] **提交上述 WebUI/发现修复**（`0f1cee6`）。**待补**：写入 `phase-p13-record.md` / `HANDOFF.md` 的回执章节尚未写。
+- [ ] **侧边栏高亮疑似不同步**：headless 驱动点击「设备」后页面已切到设备页，但侧边栏高亮仍停在上一项「设置」（见 `.tmp/ui_设备.png`）。可能是真机不会出现的焦点残留，需人工点一遍确认。
 - [ ] **把 `webui/dist` 纳入构建链路**：根因①会复发。方案二选一：(a) Dockerfile 多阶段里 `npm ci && npm run build`（服务器内存 3.95GB，需评估）；(b) `webui/dist` 入库并加 CI 校验「源码比 dist 新则失败」。同时把 `vite.config.ts` 的 `emptyOutDir` 改回 `true`。
 - [ ] **发现结果回归验证**：修复③后需用手机 + 平板各投一次，确认 picker 列表正常、无重复条目（放宽 A 记录后「一台音箱裂成多条」的风险由候选去重 + 探测择优兜底，但未做多样设备环境验证）。
 - [ ] **WebUI 无 URL 路由**：页面状态只在 `useState`（`webui/src/App.tsx:55`），无法深链接/刷新保持页面，也无法被 headless 截图直接验证。建议加 hash 路由。
