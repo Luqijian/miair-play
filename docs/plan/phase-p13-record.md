@@ -171,3 +171,13 @@ SHIELD TV（Android 11，192.168.50.177）安装 `io.github.jqssun.airplay` v0.0
 - **修复**：`TsDecryptor` 加 `pending_ts` hold-back——`decrypt()` 前置 pending 重解析；循环记录 `pes_start_off`；结束时 PES 未完成则把 `pes_start_off` 之后的整包 TS 扣留并截断返回值（最多延迟一个 RTP 帧 ≈24ms），下次调用前置。附带修复 `finish_pes` 消费后不清 pes/spans 导致的 pes_completed 双计数。
 - **验证**：148 lib + 7 miplay_media 全过（新增 straddle 回归测试：跨调用扣留后前缀正确解密、同调用多包不受影响）；真机 60s WAV 速率 **99.98%**（修复前 91.9%）、**120s 速率 100.00%（23,040,000B 精确等于实时）**、`丢弃过时缓冲帧`/`PCM 队列满`/重锚 **全部 0**、端点峰值 150/150 无静音样本（修复前每 25-46s 一次 2.2s 静音窗）、Pause 抖动 2 次全被 300ms 窗吞掉、会话稳定无 TEARDOWN。镜像 `44c948c6d0f5`。
 - 过程遗留教训：测量脚本对 `greater 200` 抓包须按 TCP seq 去重（any 设备物理+桥口各抓一份）；PUSI 位是 `byte1 & 0x40`（`byte3 & 0x40` 是 AF control）；ffmpeg stderr 仅退出时读前 1000 字符，历史错误不可见。
+
+### 6.12 起播延迟优化：6.7s → ~3.9s（2026-11-30，提交 `2eb1a23`）
+
+用户反馈「延迟目前还比较大」（m07022）。起播延迟构成分析（平板→P13C→Shairport4w）：**组 deadline 门 ~3.3s + 预缓冲 4s + 接收端 START_FILL ≈2.25s + 解码 ~0.15s**。
+
+- **组 deadline 门（最大杠杆）**：`media.rs` pump 首块 PCM 处 `group::wait_for_deadline` 等到 TIME_OFFSET 截止时刻；`group.rs` `MAX_LEAD_US=3_000_000` 把平板 initial candidate clamp 到 3s——该 lead 是**多设备首帧对齐**设计，单成员无对齐对象时等满 3.3s 是纯起播延迟。修复：单成员会话（`member_count(&key) <= 1`）跳过 deadline 门；多成员组逻辑不变。
+- **预缓冲 4s→1.5s**：4s 是 §6.11「丢拍」根因（供给 ~93%）时期的权宜之计；TsDecryptor 修复后供给恒 100%（真机 120s 速率 100.00%），1.5s 足以吸收 WiFi 突发。
+- **不可再压缩的部分**：接收端 Shairport4w `START_FILL=282` 块 ≈2.25s 是第三方常量（§6.1 决策边界：不碰第三方源码）；解码 ~0.15s。
+- **真机验证**：OpenDevice→首帧 **2.06s**（修复前 ≈4.9s）；无「组调度等待」日志（门跳过生效）；`预缓冲 1513ms 后开始送流（目标 1500ms）`。理论可闻延迟 ≈3.9s（1.5 预缓冲 + 2.25 接收端 + 0.15 解码）。
+- 备注：验收采样时平板侧无活跃媒体会话（「暂无播放」，用户此前自行播放）——起播链路已验证，可闻延迟待用户实际播放确认。

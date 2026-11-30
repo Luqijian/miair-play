@@ -334,3 +334,9 @@ Windows `IAudioMeterInformation` 渲染端点峰值连续采样：`0.418928 → 
 - 根因：音频 PES（加密前缀 256B）约 20% 跨 `decrypt()` 调用边界（straddle 实测 555/2776），旧实现只回写 `span.live` 的明文 → PES 头部 256B 加密前缀以密文喂给 ffmpeg → AAC 帧解不出 → 输出长期 ~93% 实时 → 接收端 2.25s 缓冲周期性饥饿（每次 2.2s 静音 = 丢拍）。
 - 修复：未完成 PES 的整包 TS 扣留（`pending_ts`），下次调用前置重解析（延迟 ≈24ms）；附带修复 pes_completed 双计数。
 - 真机验收（平板 49739b98 投 P13C → Shairport4w，镜像 `44c948c6d0f5`）：60s WAV 速率 **99.98%**（修复前 91.9%）；**120s 速率 100.00%**（23,040,000B 恰等于 120×192000）；丢弃/队列满/重锚全部 **0**；峰值采样 150/150 无静音（修复前每 25-46s 一次 2.2s 静音窗）；Pause 抖动 2 次全被吞；会话稳定。解密统计 pes_completed=decrypted_prefixes（100% 解密）。
+
+### 10.12 起播延迟优化（2026-11-30）：6.7s → ~3.9s（提交 `2eb1a23`）
+
+- 用户「延迟目前还比较大」（m07022）。构成：组 deadline 门 ~3.3s（`MAX_LEAD_US` clamp，多设备对齐设计对单成员是纯延迟）+ 预缓冲 4s（§6.11 时期权宜）+ 接收端 START_FILL 2.25s（第三方常量）+ 解码 0.15s。
+- 修复：单成员跳过 `wait_for_deadline`（`media.rs`）；`prebuffer_target` 4s→1.5s（`classic.rs`）。
+- 真机：OpenDevice→首帧 **2.06s**（前 ≈4.9s）、无组门等待日志、预缓冲 1513ms 生效。镜像 `15439fb2ef94`。

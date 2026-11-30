@@ -210,6 +210,15 @@ cd /e/Project/miair_play/webui && npm run build
 - **修复**：`miaird/src/miplay/media.rs` `TsDecryptor.pending_ts` hold-back（未完成 PES 整包 TS 扣留，下次前置重解析，延迟 ≈24ms）；附带修 pes_completed 双计数。
 - **验收**：60s WAV 速率 99.98%（前 91.9%）、120s **100.00%**；丢弃/队列满/重锚全 0；峰值 150/150 无静音；straddle 回归测试 ×2（`miaird/tests/miplay_media.rs`）。详见 record §6.11 / report §10.11。
 
+## 4.9 起播延迟优化 6.7s→~3.9s（2026-11-30，提交 `2eb1a23`）
+
+> 用户「延迟目前还比较大」（m07022）。
+
+- **单成员跳过组 deadline 门**（`media.rs`）：`MAX_LEAD_US=3s` clamp 是多设备首帧对齐设计，单成员等满 ~3.3s 是纯起播延迟；`member_count<=1` 时跳过。
+- **预缓冲 4s→1.5s**（`classic.rs`）：§4.8 丢拍根因修复后供给恒 100%，1.5s 足够吸收 WiFi 突发。
+- **不可再压**：接收端 Shairport4w START_FILL≈2.25s（第三方常量，不碰源码）。
+- **验收**：OpenDevice→首帧 2.06s（前 ≈4.9s）、无组门等待、预缓冲 1513ms 生效；镜像 `15439fb2ef94`。详见 record §6.12 / report §10.12。
+
 ## 5. 关键决策与约束（勿推翻）
 
 ### 用户已批准决策（m00958）
