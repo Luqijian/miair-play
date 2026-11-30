@@ -4,7 +4,7 @@ miaird/target/
 
 # Node / webui
 webui/node_modules/
-webui/dist/
+# webui/dist 已入库（TODO §1.1 根因①：防服务器 dist 陈旧）；node_modules 仍忽略
 
 # Python
 __pycache__/
