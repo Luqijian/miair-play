@@ -1070,7 +1070,7 @@ TS 包：4B 头 `47 | TEI/PUSI/priority | PID[1:0]|scrambling | afc|CC`；PSI �
 | `mArt` | base64 string | **内联封面**：带屏设备（`deviceType=2`）实测附 WebP ~8KB；也可作 `mCoverUrl` 的替代字段 |
 | `status` | 数值 | 播放状态位（与 `0x0022` 的 `state` 语义相近，未完全对齐，C） |
 | `volume` | 0–100 | 与 `0x000c SetVolume` 并存的第二条音量通道 |
-| `mSourceName` | string | **发送设备名**（如“横塘的 Mi 10 Pro”/“小米音乐”），不是 App 名（A） |
+| `mSourceName` | string | **发送设备名**（如“横塘的 <test-phone>”/“小米音乐”），不是 App 名（A） |
 | `mDeviceState` | 数值 | 设备/播放状态（MPFW 真机值为 `2`/`3`） |
 | `mExtension` | object/string? | 真机新出现的扩展键；内容随 App 变化，建议只记录不依赖（C） |
 

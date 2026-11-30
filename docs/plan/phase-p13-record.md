@@ -20,7 +20,7 @@
 
 无新增依赖；MSRV 1.83 不变。
 
-## 2. 真机验收（Mi 10 Pro `b9106c1` → 虚拟音箱 ×3 → 服务器 192.168.50.2）
+## 2. 真机验收（<test-phone> `<phone-serial>` → 虚拟音箱 ×3 → 服务器 192.168.50.<n>）
 
 ### 2.1 通过项
 
@@ -30,7 +30,7 @@
 | 首帧同步误差（客观） | 单成员 1516µs / 1204µs / 816µs（多轮）；⭐ 两成员同组 `skew_spread_us=51`（P13A 1603µs vs P13B 1552µs，首帧释放差仅 51µs） |
 | 迟到成员复用首候选 | P13B 加入后 `commits_by_key[(initial,0)]` 复用：同 `value_us`/`ordinal 1`/同一 `deadline` |
 | 40B 校时服务 | 每成员独立端口随会话启动（`.253:46203`、`.252:46626`、`.251:46626`），`wfd_timer_server_port` 解析正常 |
-| 组广播 Pause/Resume | `P13 组控制广播: PAUSE → 成员 P13A/P13B/P13C（组 192.168.50.131，代次 1）`；MEDIA_PLAY → `RESUME ×N（代次 2→35）`；`/api/group` generation 同步递增 |
+| 组广播 Pause/Resume | `P13 组控制广播: PAUSE → 成员 P13A/P13B/P13C（组 192.168.50.<n>，代次 1）`；MEDIA_PLAY → `RESUME ×N（代次 2→35）`；`/api/group` generation 同步递增 |
 | 多实例扇出（部署面） | 单容器多实例互不干扰：各自 Lyra/TCP/校时端口/组注册独立；~~`MIAIR_INSTANCES` 分号分隔~~（已移除，2026-11-30 起全自动发现桥接，虚拟 IP 别名由实例自挂 `ip addr add …/32`） |
 | 63 台上限 | `spawn_instance` 总数检查，超限报「实例数已达上限 63（协议 §8.1 MaximumParticipantCount）」 |
 | 主成员 AP2 输出 | sp-ap2b `player.c:1595 audio block` 持续递增（44.1kHz 满速）、暂停→FLUSH→恢复→继续出声、元数据/封面正常 |
@@ -41,8 +41,8 @@
 
 ### 2.3 部署要点
 
-- 服务器无 buildx：`tar -cf - miaird/src … | ssh Home-PVE-iStoreOS "tar -xf - -C /root/docker/miair_play"` + `docker compose -f docker-compose.ap2std.yml build` + **rm+run（不能 restart）**。
-- 虚拟 IP 别名：`ip addr add 192.168.50.25{1,2,3}/24 dev br-lan label br-lan:v1x`。
+- 服务器无 buildx：`tar -cf - miaird/src … | ssh <deploy-host> "tar -xf - -C /root/docker/miair_play"` + `docker compose -f docker-compose.ap2std.yml build` + **rm+run（不能 restart）**。
+- 虚拟 IP 别名：`ip addr add 192.168.50.<n>{1,2,3}/24 dev br-lan label br-lan:v1x`。
 - 旧 `miaird` 容器（auto 模式占 .250-.254:8899）必须先 `docker stop`。
 - 第二 classic 接收端：sp-ap2b 容器内 `shairport-sync -a P13BRecv -vvvv -o stdout -p 5001`（独立 AP2 容器不可行：nqptp 319/320 冲突、1.2.9 对第二 SMI 名不建 shm）。
 
@@ -55,9 +55,9 @@ P13 按规划范围交付并达到可验证的客观同步指标（两成员首�
 > **本节推翻上面 §2.1/§3 的"持续出声/已交付"乐观判定。** 由 lead+leg-web/leg-tv/leg-server 三方客观复测，逐腿结论如下：
 
 - **P13A(ap2std)**：真机投送呈「卡在 connecting 永不点亮」或「仅推 ~60 ALAC 帧 / 172KB≈0.98s 即 TEARDOWN」两种异常；**未复现持续出声**。既有 §2.1 的"持续出声"证据实为 `-o stdout` 接收端上 `audio block` 计数增长，**非物理出声**（sp-ap2b 容器无 `/dev/snd`、无真实声卡、stdout 无人 drain，`player.c:1595 payload not freed`）。
-- **P13C(ap2std)**：`/api/settings` 显示 target=`ap2std://192.168.50.2:{{PASSWORD_i0zd9i8r}}` —— 端口为**未替换占位符**，配置层即坏；且三 AP2 腿共用同一 :7000 单接收端。
+- **P13C(ap2std)**：`/api/settings` 显示 target=`ap2std://192.168.50.<n>:{{PASSWORD_i0zd9i8r}}` —— 端口为**未替换占位符**，配置层即坏；且三 AP2 腿共用同一 :7000 单接收端。
 - **P13B(classic)**：`.2:5001` **无监听**、sp-ap2b 内**无 classic 接收进程**（run.sh 只起 :7000），接收端缺失，必然无声。
-- **横塘的电视**：SHIELD(192.168.50.177) 无任何 AirPlay 端口(7000/5000/7100/47000 全无)；"电视"真身是 HAOS aircast 插件伪装，投送时 SHIELD `cast_core` 每秒 `Unable to determine which app to bind to` 死循环 → 转圈无限重试。
+- **<test-tv>**：SHIELD(192.168.50.<n>) 无任何 AirPlay 端口(7000/5000/7100/47000 全无)；"电视"真身是 HAOS aircast 插件伪装，投送时 SHIELD `cast_core` 每秒 `Unable to determine which app to bind to` 死循环 → 转圈无限重试。
 - **AP2 断连僵尸刷屏根因**：`miaird/src/audio/ap2_std/output.rs:118-156` meta_tick 分支对传输层错误仅 `log::warn!` 吞掉不 break → 永久刷 Broken pipe。
 - **WebUI 假健康**：speakers.online=true / sessions=N / nowPlaying 进度 1.0 全为入站/控制通道口径，与出声无关；`airplayTargets.online:false` 与之矛盾。
 
@@ -99,9 +99,9 @@ P13 按规划范围交付并达到可验证的客观同步指标（两成员首�
 - `miaird/src/audio/raop.rs` 接线：`RaopEncryption{rsaaeskey,iv,key}`；`build_sdp` 在 `a=fmtp:96` 后插 `a=rsaaeskey:<b64 无填充>` + `a=aesiv:<b64>`；`write_frames` 在 12B RTP 头之后逐包加密；开关 `MIAIR_RAOP_ENCRYPT=1`（默认明文 `et=0`）。
 - 144 单测通过；OAEP/AES 用接收端私钥双向交叉验证（Rust 与 Python 两套独立实现均正确还原 AES key）。
 
-### 6.3 真机端到端验收（P13C → Shairport4w 1.0.9.7 @ 192.168.50.10:5000）
+### 6.3 真机端到端验收（P13C → Shairport4w 1.0.9.7 @ 192.168.50.<n>:5000）
 
-- 明文 SDP 时 Shairport4w SETUP 必 503（`HairTunes.cpp:183-193` `if (!m_AES.Open(...)) return false;`）；补 `et=1` 后 ANNOUNCE/SETUP/RECORD **全部 200**，`session=DEADBEEF`，`audio_remote=192.168.50.10:6004`。
+- 明文 SDP 时 Shairport4w SETUP 必 503（`HairTunes.cpp:183-193` `if (!m_AES.Open(...)) return false;`）；补 `et=1` 后 ANNOUNCE/SETUP/RECORD **全部 200**，`session=DEADBEEF`，`audio_remote=192.168.50.<n>:6004`。
 - 组同步误差 **1266µs**（非 165s）；连续推送 23284800 帧 ≈ 8.8 分钟。
 - **真声验证**：DELL U2723QX（NVIDIA HDA，本机唯一 ACTIVE 真实输出端点）`IAudioMeterInformation` 峰值随音乐起伏 `0.15~0.99`，持续非零 → 真实 PCM 已送达声卡渲染。
 - 本机无独立物理音响设备，只有 DELL 显示器内建音箱（HDMI/DP）+ Steam 虚拟设备；`Mi TV` HDMI 端点未连接。
@@ -114,7 +114,7 @@ P13 按规划范围交付并达到可验证的客观同步指标（两成员首�
 
 ### 6.5 TV 腿（SHIELD）结论：第三方 app 协议层不可用
 
-SHIELD TV（Android 11，192.168.50.177）安装 `io.github.jqssun.airplay` v0.0.36 后经完整协议取证，判定 **不可用于 miaird 投放**：
+SHIELD TV（Android 11，192.168.50.<n>）安装 `io.github.jqssun.airplay` v0.0.36 后经完整协议取证，判定 **不可用于 miaird 投放**：
 
 - `OPTIONS *` 的 `Public:` 无 `ANNOUNCE`；`ANNOUNCE` → `501 Not Implemented`（classic RAOP 不可用）。
 - `/pair-setup`：HTTP 语法一律 `404`；RTSP 语法返回**假 `200` 但 body 0 字节**（不解析 HAP TLV8、不回 M2），logcat `E/AirPlayNative: Invalid pair-setup data`。
@@ -126,13 +126,13 @@ SHIELD TV（Android 11，192.168.50.177）安装 `io.github.jqssun.airplay` v0.0
 
 - **进度条**：`raop.rs::set_progress` 原把毫秒直接写进 `progress: start/cur/end`，但该行单位是 **44100Hz RTP 采样帧时间戳**（接收端 `Shairport4w.cpp:625` 用 `(end-start)/m_lfFreq`；libraop `raopcl_set_progress` 亦按 `NTP2TS(elapsed,sample_rate)` 换算）。修复为 `to_frames(ms)=ms*44100/1000`、`started=now.wrapping_sub(to_frames(cur_ms))`、`end=started+to_frames(end_ms)`。真机面板从 `--:--` 变为 `-01:20 / 02:43`（倒计时/总时长），播放中随时间推进。子进程路径（cliraop）用毫秒本就正确，未动。
 - **播放控制（DACP）**：新增 `miaird/src/dacp.rs`——`dacp_id()` 由 device_id FNV-1a 派生 8 位 hex；`DacpServer` 用 axum 起 `/ctrl-int/1/*cmd`（`play|playresume|resume`→`group::control_all(false)`，`pause|playpause|stop`→`control_all(true)`，跳曲/快进仅记日志；MiPlay sink 无反向控制源能力，属诚实边界），**绑实例虚拟 IP** 避免多实例同端口冲突；`build_dacp_mdns()` 手写 PTR/SRV/TXT/A 四记录应答。mDNS 由 `lyra/server.rs` 统一广播（避免多 socket 抢 5353）。RAOP 请求链路注入 `DACP-ID: <dacp_id>` 头（tcp→wfd→media→classic→raop 逐层透传），使接收端 `HasMultimediaControl` 通过、按钮点亮。
-- **验证**：`cargo test --features ap2_std --lib` 147 passed（+3 dacp）、`--test raop_proto` 2 passed。真机：AVAHI 见 3 个 `iTunes_Ctrl_0CEAxxxx` @ 192.168.50.25x:9499；curl `GET /ctrl-int/1/pause` → 200 且日志 `classic RAOP 暂停（原生：停送帧，会话保持）`；Shairport4w 面板 7 个控制键 `enabled=True`。
-- **合规客户端端到端验证**：编写与 libraop `raop_server.c:696→search_remote_cb` 完全同构的 DACP 客户端（mDNS 查 `_dacp._tcp` → 解 SRV target + A 记录得 IP → 直连 `IP:port`），成功解析 P13C `A95000FB.local→192.168.50.251:9499` 并收到 `HTTP/1.1 200 OK`。⇒ **DACP 协议层实现正确，正规 AirPlay 动态控制可用**。
-- **已知环境限制（非代码问题）**：Shairport4w 的 DACP 客户端只做 `DNSServiceResolve` 拿 hostname（`sp_bonjour.cpp:390` `hosttarget`），再交给 Winsock `getaddrinfo` 二次解析（`MainDlg.cpp:384` `client.Connect(hostname,port)`）；本机 Windows 的 `getaddrinfo` 不走 Bonjour（`dns-sd -G v4` 能查 `A95000FB.local→192.168.50.251`，但 `Dns.GetHostAddresses`/TcpClient 均 `No such host`），故这台机器上面板按钮点亮但点击连接失败。**正规实现（libraop 等）解析 IP 直连不受影响**；要在这台 Windows 上验证面板点击，只需给 hosts 加 `192.168.50.251 A95000FB.local`（提权）。
+- **验证**：`cargo test --features ap2_std --lib` 147 passed（+3 dacp）、`--test raop_proto` 2 passed。真机：AVAHI 见 3 个 `iTunes_Ctrl_0CEAxxxx` @ 192.168.50.<n>x:9499；curl `GET /ctrl-int/1/pause` → 200 且日志 `classic RAOP 暂停（原生：停送帧，会话保持）`；Shairport4w 面板 7 个控制键 `enabled=True`。
+- **合规客户端端到端验证**：编写与 libraop `raop_server.c:696→search_remote_cb` 完全同构的 DACP 客户端（mDNS 查 `_dacp._tcp` → 解 SRV target + A 记录得 IP → 直连 `IP:port`），成功解析 P13C `<dacp-host>.local→192.168.50.<n>:9499` 并收到 `HTTP/1.1 200 OK`。⇒ **DACP 协议层实现正确，正规 AirPlay 动态控制可用**。
+- **已知环境限制（非代码问题）**：Shairport4w 的 DACP 客户端只做 `DNSServiceResolve` 拿 hostname（`sp_bonjour.cpp:390` `hosttarget`），再交给 Winsock `getaddrinfo` 二次解析（`MainDlg.cpp:384` `client.Connect(hostname,port)`）；本机 Windows 的 `getaddrinfo` 不走 Bonjour（`dns-sd -G v4` 能查 `<dacp-host>.local→192.168.50.<n>`，但 `Dns.GetHostAddresses`/TcpClient 均 `No such host`），故这台机器上面板按钮点亮但点击连接失败。**正规实现（libraop 等）解析 IP 直连不受影响**；要在这台 Windows 上验证面板点击，只需给 hosts 加 `192.168.50.<n> <dacp-host>.local`（提权）。
 
 ### 6.7 HyperOS3 平板发现修复 + classic RAOP 节流 Zeno 死锁修复 + 平板实际投送验收（2026-11-29，提交 `854a372`、`8f8d740`）
 
-- **平板发现不了设备**（回应"HyperOS3 平板搜索不到 miairplay 设备"）：`lyra/server.rs` 的 `control_frame_handler` 写死 `0101ffff` 控制握手必须 30B 才回显（Mi 10 Pro/MIUI 的形状）；HyperOS3 平板（Xiaomi Pad 6 Pro, OS3.0.7.0）发 **54B 变体** 被静默丢弃 → 0x81 控制认证无从发起 → picker 列不出设备。修复为任意长度且头为 `0101ffff` 一律原样回显 + 54B 回归测试（148 单测）。真机：平板 picker 修复前 0 台 miair 设备 → 修复后 P13A/P13B/P13C 全部列出，tcpdump 证实三实例会话流量对称。平板 picker 有扫描缓存，偶发只列部分设备时重开面板即可。
+- **平板发现不了设备**（回应"HyperOS3 平板搜索不到 miairplay 设备"）：`lyra/server.rs` 的 `control_frame_handler` 写死 `0101ffff` 控制握手必须 30B 才回显（<test-phone>/MIUI 的形状）；HyperOS3 平板（<test-pad>, OS3.0.7.0）发 **54B 变体** 被静默丢弃 → 0x81 控制认证无从发起 → picker 列不出设备。修复为任意长度且头为 `0101ffff` 一律原样回显 + 54B 回归测试（148 单测）。真机：平板 picker 修复前 0 台 miair 设备 → 修复后 P13A/P13B/P13C 全部列出，tcpdump 证实三实例会话流量对称。平板 picker 有扫描缓存，偶发只列部分设备时重开面板即可。
 - **classic RAOP 节流 Zeno 死锁**（平板实际投送时发现）：`raop.rs::pace_action` 的 Drop 路径按接收节拍逐包快进媒体时钟（每包 352/44100≈7.98ms），而流按实时匀速到达时下一包恰好 ~8ms 后才到——**追赶速度==墙钟速度，滞后永不收敛**。流出现 <1s 的停顿（小于 `PACE_RESUME_GAP=1s`，不触发中断重锚）即进入该死锁：无限刷「丢弃过时缓冲帧 N（落后 Xs）」、**RTP 零发出**（tcpdump 证实）、接收端静音。手机流带突发冗余能冲出该状态（此前手机验收全过），按实时到达的平板流则永久静音。修复：连续丢弃 64 包（`PACE_REANCHOR_DROPS`，≈0.5s 媒体时间）仍不收敛 → 重锚墙钟接受现有延迟恢复送流；瞬态囤积（快于实时到达）仍按原逻辑丢弃。提交 `8f8d740`。
 - **平板实际投送验收（P13C → Shairport4w）**：平板控制中心选 P13C → 小米音乐 `state=PLAYING` → RAOP 会话全通（ANNOUNCE/SETUP/RECORD 200、同步误差 1308µs、`首帧已发送 seq=1`、sync ts 每秒 +44100 递增）→ **Windows 渲染端点 `IAudioMeterInformation` 峰值 0.42~0.57 持续非零**（此前恒 0.000000）。修复后日志形态：偶发停顿（落后 0.5~0.6s）→ `连续丢弃 64 包仍落后 0.5s，重锚墙钟接受延迟` → 恢复连续送流，`outputAlive=1`、`lastOutputSecondsAgo=0`。
 - **环境注**：验收时 DELL U2723QX 的 HDMI 音频端点已不在 ACTIVE 列表（显示器休眠/切源），Windows 默认渲染设备为 Steam Streaming Speakers，Shairport4w（WAVE_MAPPER=默认设备）的 PCM 实际送达该端点（峰值非零即证据）。物理听感依赖显示器音频端点恢复 ACTIVE。
@@ -197,4 +197,4 @@ SHIELD TV（Android 11，192.168.50.177）安装 `io.github.jqssun.airplay` v0.0
 - **自动发现傻瓜化（`479232b`）**：`MIAIR_INSTANCES` 删除；`instance.rs::ensure_virtual_alias` 实例自挂虚拟 IP 别名（需 `--cap-add NET_ADMIN`）；Dockerfile 补 iproute2（USTC 镜像）；README 重写为一条命令部署。
 - **nowPlaying 残留（`a9a8c23`）**：媒体腿结束即 `set_session(false)`（此前只靠控制腿退出，pad 停止投送不清状态，sessions=13 残留）。
 - **设置页清理 + 主题持久化（`9e6eb4d`）**：删名称/端口/目标三项；主题 localStorage 持久化；`PUT /api/settings` 只留 webPort/captureEnabled。
-- 验证：148 单测 + 全集成过；真机投 LQJ-WORKSTATION 峰值 0.58–0.69；停止投送 ~12s 后 0/0/暂无投送。
+- 验证：148 单测 + 全集成过；真机投 <workstation> 峰值 0.58–0.69；停止投送 ~12s 后 0/0/暂无投送。

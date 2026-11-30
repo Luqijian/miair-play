@@ -2,7 +2,7 @@
 
 - 日期：2026-11-28
 - 测试人：lead（Agent Teams：lead + leg-web/leg-tv/leg-server）
-- 被测：`miair-p12` 容器（镜像 `miair_play-miaird:latest` sha256:a9ea5d8039，HEAD be73307）3 实例 P13A/P13B/P13C + 手机 Mi 10 Pro(`b9106c1`) + "横塘的电视"(SHIELD) + 服务器 192.168.50.2(Home-PVE-iStoreOS)
+- 被测：`miair-p12` 容器（镜像 `miair_play-miaird:latest` sha256:a9ea5d8039，HEAD be73307）3 实例 P13A/P13B/P13C + 手机 <test-phone>(`<phone-serial>`) + "<test-tv>"(SHIELD) + 服务器 192.168.50.<n>(<deploy-host>)
 - 判定口径：**"投放成功"= 手机发起投送后，目标接收端持续收到音频帧且物理出声**（不是"链路握手完成"、不是 WebUI 指标自报）。
 
 ---
@@ -13,10 +13,10 @@
 
 | 腿 | 目标 | 用户视角现象 | 客观判定 |
 |---|---|---|---|
-| **P13A**（ap2std） | →192.168.50.2:7000 sp-ap2b | cast picker 里 P13A 转圈"连接中"，永不点亮；无症状出声 | ❌ 失败：或卡在 handshake、或仅推 ~60 帧(≈0.9s)即 TEARDOWN |
-| **P13C**（ap2std） | →192.168.50.2:`{{PASSWORD_i0zd9i8r}}`(未替换占位符) | 同上 | ❌ 失败：target 端口是未替换配置占位符，且与 P13A 争用同一 :7000 |
-| **P13B**（classic） | →192.168.50.2:5001 | 无声 | ❌ 失败：:5001 无监听、接收端无 classic 进程 |
-| **横塘的电视** | 手机→aircast(HAOS 192.168.50.153)→Google Cast→SHIELD:8009 | picker 里"横塘的电视"转圈"连接中"，电视黑屏/屏保 | ❌ 失败：SHIELD cast_core 每秒 "Unable to determine which app to bind to" 死循环 |
+| **P13A**（ap2std） | →192.168.50.<n>:7000 sp-ap2b | cast picker 里 P13A 转圈"连接中"，永不点亮；无症状出声 | ❌ 失败：或卡在 handshake、或仅推 ~60 帧(≈0.9s)即 TEARDOWN |
+| **P13C**（ap2std） | →192.168.50.<n>:`{{PASSWORD_i0zd9i8r}}`(未替换占位符) | 同上 | ❌ 失败：target 端口是未替换配置占位符，且与 P13A 争用同一 :7000 |
+| **P13B**（classic） | →192.168.50.<n>:5001 | 无声 | ❌ 失败：:5001 无监听、接收端无 classic 进程 |
+| **<test-tv>** | 手机→aircast(HAOS 192.168.50.<n>)→Google Cast→SHIELD:8009 | picker 里"<test-tv>"转圈"连接中"，电视黑屏/屏保 | ❌ 失败：SHIELD cast_core 每秒 "Unable to determine which app to bind to" 死循环 |
 | 书房Xiaomi智能 | 手机原生（不经桥） | 手机原生多投真实小米音箱 | ⚠️ 非本桥职责；属手机原生直连真实设备 |
 
 ---
@@ -26,13 +26,13 @@
 ### 1.1 虚拟音箱（桥）实例
 `MIAIR_INSTANCES`（p12 容器 env，端口被脱敏为占位符）：
 ```
-P13A@192.168.50.253@ap2std://192.168.50.2:<pw?>          mode=ap2
-P13B@192.168.50.252@classic://192.168.50.2:5001          mode=classic
-P13C@192.168.50.251@ap2std://192.168.50.2:{{PASSWORD_i0zd9i8r}}  mode=ap2  ← 未替换占位符
+P13A@192.168.50.<n>@ap2std://192.168.50.<n>:<pw?>          mode=ap2
+P13B@192.168.50.<n>@classic://192.168.50.<n>:5001          mode=classic
+P13C@192.168.50.<n>@ap2std://192.168.50.<n>:{{PASSWORD_i0zd9i8r}}  mode=ap2  ← 未替换占位符
 ```
 - 三实例各自在 .251/.252/.253:8899 监听（`netstat` 实测）。
-- **所有 AP2 腿都指向同一个接收端 192.168.50.2:7000（sp-ap2b）** —— 3 台虚拟音箱共用 1 个 AP2 接收端，本质无法独立出声。
-- **classic 腿指向 192.168.50.2:5001，但 .2 上 5000/5001/7100 全无监听**（`netstat -tln` 仅见 18082、8899×3、7000、3200）。
+- **所有 AP2 腿都指向同一个接收端 192.168.50.<n>:7000（sp-ap2b）** —— 3 台虚拟音箱共用 1 个 AP2 接收端，本质无法独立出声。
+- **classic 腿指向 192.168.50.<n>:5001，但 .2 上 5000/5001/7100 全无监听**（`netstat -tln` 仅见 18082、8899×3、7000、3200）。
 
 ### 1.2 接收端 sp-ap2b（AP2）
 `shairport-sync --service-type=airplay2 -a P12S0Recv -vvvv -o stdout -p 7000`，features `0x401c4a00`。
@@ -40,9 +40,9 @@ P13C@192.168.50.251@ap2std://192.168.50.2:{{PASSWORD_i0zd9i8r}}  mode=ap2  ← �
 - 后端 `-o stdout`：PCM 写进程 stdout（=docker log），**无人消费/不 drain**，音频块只堆 buffer（`player.c:1595 ... payload not freed`，重启前累计 184693 条）。
 - 结论：**即便帧完美到达，此接收端物理上也不会出声**——属测试环境缺陷，非产品逻辑，但直接导致"无声"无法用此接收端验证。
 
-### 1.3 "横塘的电视"（SHIELD 路径）
-- SHIELD(192.168.50.177) `/proc/net/tcp{,6}` 实测：**7000/5000/7100/47000 全无监听**；仅有 8008(`0x1F48`)/8009(`0x1F49`) Google Cast 端口。
-- `_raop._tcp` 里 "SHIELD Android TV of LQJ+" 真身 = **HAOS(192.168.50.153) 上的 aircast 插件**（hostname=a0d7b954-aircast.local, am=aircast, vn=3），伪装成电视名；aircast 把 RTSP 收到的音频转 Google Cast 投到 SHIELD:8009。
+### 1.3 "<test-tv>"（SHIELD 路径）
+- SHIELD(192.168.50.<n>) `/proc/net/tcp{,6}` 实测：**7000/5000/7100/47000 全无监听**；仅有 8008(`0x1F48`)/8009(`0x1F49`) Google Cast 端口。
+- `_raop._tcp` 里 "SHIELD Android TV of <user>+" 真身 = **HAOS(192.168.50.<n>) 上的 aircast 插件**（hostname=a0d7b954-aircast.local, am=aircast, vn=3），伪装成电视名；aircast 把 RTSP 收到的音频转 Google Cast 投到 SHIELD:8009。
 - aircast RTSP 端口**会轮换**（两次 browse 52467→58609）——本身就是"有时投不上"的直接原因之一。
 - SHIELD 前台=Google 屏保 `com.google.android.backdrop/.DreamActivity`；cast 接收进程=`com.google.android.apps.mediashell`(CastApplication)。
 
@@ -55,8 +55,8 @@ P13C@192.168.50.251@ap2std://192.168.50.2:{{PASSWORD_i0zd9i8r}}  mode=ap2  ← �
 **异常 A：卡死"连接中"。** 单独选 P13A 后，手机 cast picker 上 P13A 的 radio 持续显示**半亮转圈**（connecting），永不点亮成已选；连续观察 >20s 不变。服务端 `/api/health` `sessions` 从 1→2→3 递增但 `lastPcmSecondsAgo` 冻结（从 2s 涨到 102s/125s），**capture wav 不再增长**。p12 日志停在 handshake：
 ```
 lyra 安全通道已建立 ... logical 连接已接受 port=8899
-mDNS 未匹配到 192.168.50.2 的 AirPlay 服务实例，暂用合成标签
-MiPlay WFD 会话结束: WFD 回连 192.168.50.131:42097 超时
+mDNS 未匹配到 192.168.50.<n> 的 AirPlay 服务实例，暂用合成标签
+MiPlay WFD 会话结束: WFD 回连 192.168.50.<n>:42097 超时
 ```
 → WFD 媒体腿回连超时，从未产生新 PCM。
 
@@ -75,15 +75,15 @@ MiPlay WFD 会话结束: WFD 回连 192.168.50.131:42097 超时
 > 备注（相对既有 P13 记录）：既有记录称"主成员 AP2 输出持续出声"，本次真机复测**未复现持续出声**，且与 legs 一致——此前"通过"结论建立在此 stdout 接收端 + 短 burst 上，属过乐观判定。
 
 ### 2.2 P13C（ap2std）—— 失败（配置缺陷）
-`/api/settings` 与 `/api/dashboard` 明确显示 P13C `target: "ap2std://192.168.50.2:{{PASSWORD_i0zd9i8r}}"` —— **端口位置是一个未替换的密码占位符**（而 P13A 显示 `:7000`、P13B 显示 `:5001` 均为真实值）。该 target 是非法 URI，P13C 无法连到任何有效端口；且即便修正，也仍与 P13A 共用 :7000 单接收端。→ P13C 配置层即坏。
+`/api/settings` 与 `/api/dashboard` 明确显示 P13C `target: "ap2std://192.168.50.<n>:{{PASSWORD_i0zd9i8r}}"` —— **端口位置是一个未替换的密码占位符**（而 P13A 显示 `:7000`、P13B 显示 `:5001` 均为真实值）。该 target 是非法 URI，P13C 无法连到任何有效端口；且即便修正，也仍与 P13A 共用 :7000 单接收端。→ P13C 配置层即坏。
 
 ### 2.3 P13B（classic）—— 失败（接收端缺失）
-- 发送侧曾 PASS：`raop_play ... connected to 192.168.50.2 on port 5001`、`classic RAOP 首个 PCM 块已推送 (3528B @44.1k)`。
+- 发送侧曾 PASS：`raop_play ... connected to 192.168.50.<n> on port 5001`、`classic RAOP 首个 PCM 块已推送 (3528B @44.1k)`。
 - 接收侧 FAIL：`.2` 上 **5001 无监听**，sp-ap2b 容器内**无 `-a P13BRecv -p 5001` 进程**（`docker exec ps` 仅见 :7000 AP2 + nqptp）；sp-ap2b 全日志无任何 classic 会话/解码/音频块。本轮再投 P13B，p12 日志只有 WFD 回连一行，之后无 classic 连接/首帧记录。
 - → 接收端缺失，必然无声。
 
-### 2.4 横塘的电视（aircast→SHIELD Cast）—— 失败（Cast 接收端绑不上）
-- 手机选中"横塘的电视"后同样转圈"连接中"。
+### 2.4 <test-tv>（aircast→SHIELD Cast）—— 失败（Cast 接收端绑不上）
+- 手机选中"<test-tv>"后同样转圈"连接中"。
 - SHIELD adb logcat 实测：`com.google.android.apps.mediashell` 进程每秒刷
   ```
   E cast_core: v2_ipc_handler.cc:134 Unable to determine which app to bind to
@@ -141,7 +141,7 @@ WARN miaird::audio::ap2_std::output 标准 AP2 进度下发失败: SET_PARAMETER
 | 单成员投放 P13A | ❌ | 见 §2.1（卡连接 / 1s即断） |
 | 单成员投放 P13C | ❌ | §2.2 target 占位符坏 + 共用 :7000 |
 | 单成员投放 P13B(classic) | ❌ | §2.3 接收端 :5001 缺失 |
-| 投放"横塘的电视" | ❌ | §2.4 Cast 绑定死循环 |
+| 投放"<test-tv>" | ❌ | §2.4 Cast 绑定死循环 |
 | 多成员组播 P13A+P13B+P13C | ❌ | 无法成立：接收端仅 1 个 :7000、无 classic；手机侧亦拒绝第二成员长期驻留 |
 | Pause | ⚠️ 协议层有广播（既有记录 pause_count++），但因流不持续，无实际可暂停的持续时间；真机未见"暂停→继续出声"闭环 | §2.1 流短 |
 | Resume | ⚠️ 同上（resume_count 计数递增，非出声验证） | — |
@@ -168,10 +168,10 @@ WARN miaird::audio::ap2_std::output 标准 AP2 进度下发失败: SET_PARAMETER
 ## 7. 复现步骤（任一条腿）
 
 1. `docker ps` 确认 miair-p12、sp-ap2b 在跑；`netstat -tln` 确认 .2 上仅 7000/8899×3/18082 监听。
-2. 手机下拉控制中心→媒体卡右上 cast 图标（实际坐标≈(453,666)）→ 选择 P13A/P13B/P13C/横塘的电视 之一。
-3. 观察：picker 该项转圈不点亮；`curl http://192.168.50.2:18082/api/health` 的 `lastPcmSecondsAgo` 会冻结；`/data/capture-*.wav` 停在 172076B 左右。
+2. 手机下拉控制中心→媒体卡右上 cast 图标（实际坐标≈(453,666)）→ 选择 P13A/P13B/P13C/<test-tv> 之一。
+3. 观察：picker 该项转圈不点亮；`curl http://192.168.50.<n>:18082/api/health` 的 `lastPcmSecondsAgo` 会冻结；`/data/capture-*.wav` 停在 172076B 左右。
 4. `docker logs --since 30s miair-p12` 看 WFD 回连超时 / 99 PES / 60 帧收尾 / Broken pipe。
-5. TV 腿：`adb -s 192.168.50.177:5555 logcat -d | grep cast_core` 看每秒 `Unable to determine which app to bind to`。
+5. TV 腿：`adb -s 192.168.50.<n>:5555 logcat -d | grep cast_core` 看每秒 `Unable to determine which app to bind to`。
 
 ---
 
@@ -192,7 +192,7 @@ WARN miaird::audio::ap2_std::output 标准 AP2 进度下发失败: SET_PARAMETER
 
 1. **【测试环境】接收端无真实声卡** → 三接收端（`sp-ap2b`:7000 / `sp-ap2c`:7001 / `sp-classic`:5001）统一改 `-o alsa -- -d null`，PCM 被实时 drain。真机 P13A `audio block` 计数从 2685→3356+ 持续增长（~262 块/秒），确认实时吞吐；物理出声仍受限于主机无 `/dev/snd`（仅 timer），需真硬件才能听感验收。
 2. **【产品·输出任务不死】`output.rs` meta 分支吞错** → 新增 `is_fatal_transport_error()` 匹配 Broken pipe/early eof/发送失败/读取帧前缀失败等；三处 meta Err 分支命中即 `break 'main` 走 teardown；`orchestrator.teardown` 无论成败必 `ptp_master.stop()`。真机"下发失败"僵尸刷屏计数归零（原累计 9005 条）。
-3. **【产品·接收端缺失】classic :5001** → 新增 `sp-classic` 容器（`--service-type=classic -a P13BRecv -o alsa -- -d null -p 5001`，共享 nqptp shm 但 avahi 独立）。真机 `raop_play connected to 192.168.50.2 on port 5001`、`alsa: write` 1715 次/8s。
+3. **【产品·接收端缺失】classic :5001** → 新增 `sp-classic` 容器（`--service-type=classic -a P13BRecv -o alsa -- -d null -p 5001`，共享 nqptp shm 但 avahi 独立）。真机 `raop_play connected to 192.168.50.<n> on port 5001`、`alsa: write` 1715 次/8s。
 4. **【产品·TV 链路】aircast→SHIELD Cast** → **未修**。复测确认 SHIELD mediashell 每秒 `Unable to determine which app to bind to` 死循环，根因在 HAOS aircast 发的 Cast appId/contentId 与 SHIELD 已装 app 不匹配，非本项目代码可修。待用户决策：装 SHIELD 原生 AirPlay app 或调 aircast 配置。
 5. **【产品·配置】P13C 占位符 + 单 :7000** → `MIAIR_INSTANCES` P13C 端口 `:{{...}}` → `:7001`，新增独立 `sp-ap2c`（`ENABLE_NQPTP=0` 复用共享 nqptp）。真机 P13C 隔离投放持续 12s+。遗留：多成员组切换时 deadline 复用旧组提交（`group.rs:444-465` note_first_output 算 skew=now-deadline，`MAX_LEAD_US=3s`）致 165s 同步误差，属组调度边界，另案。
 6. **【手机侧·1s 即断】** → `wfd.rs connect_bound` 超时 5s→12s（消除偶发回连超时）；音量根因（手机全程不发 SetVolume）以建连即下发 `session.set_volume(100)` 满音量基线修复（`Output Level -54.89dB → 0.00dB`）。真机 P13A 持续投放 40s+，未再 1s 即断。
@@ -212,10 +212,10 @@ WARN miaird::audio::ap2_std::output 标准 AP2 进度下发失败: SET_PARAMETER
 
 ### 10.1 物理音响腿：classic RAOP `et=1` 加密打通（提交 `ce11bc3`）
 
-- **背景**：本机 `C:\Users\luqijian\Desktop\AirPlay-win-x64`（后改用 Shairport4w 1.0.9.7）作为 RAOP 接收端，`192.168.50.10:5000`。
+- **背景**：本机 `C:\Users\luqijian\Desktop\AirPlay-win-x64`（后改用 Shairport4w 1.0.9.7）作为 RAOP 接收端，`192.168.50.<n>:5000`。
 - **根因**：Shairport4w `src/HairTunes.cpp:183-193` `if (!m_AES.Open(...)) return false;` —— 明文 SDP 时 SETUP 必返 503。它要求 `et=1`（RSA-OAEP-SHA1 包装 AES key）。
 - **实现**（`miaird/src/audio/raop_crypto.rs` 新建 286 行 + `raop.rs` 接线）：手写 RSA-OAEP-SHA1（`num_bigint`+`sha1`，无 `rsa`/`cbc` crate，`.cargo/config.toml` 强制 vendored 离线）+ AES-128-CBC 逐包（固定 IV、只加密 `len/16*16` 整块、尾块明文，与 libraop `raop_client.c:315-343` 一致）；SDP 加 `a=rsaaeskey:`/`a=aesiv:`（base64 去 `=`）；开关 `MIAIR_RAOP_ENCRYPT=1`，默认明文回退。RSA 公钥定案=AirPort Express 公开标准密钥（与 libraop `raop_client.c` `char n[]` 逐字节同，非 hack）。
-- **真机**：ANNOUNCE/SETUP/RECORD 全 `200`，`session=DEADBEEF`，`audio_remote=192.168.50.10:6004`，组同步误差 1266µs（非 165s），连续推送 23284800 帧≈8.8 分钟。
+- **真机**：ANNOUNCE/SETUP/RECORD 全 `200`，`session=DEADBEEF`，`audio_remote=192.168.50.<n>:6004`，组同步误差 1266µs（非 165s），连续推送 23284800 帧≈8.8 分钟。
 - **真声验证**（决定性）：`IAudioMeterInformation` 采 DELL U2723QX（本机唯一 ACTIVE 真实输出）端点峰值 `0.999869→0.727333→…→0.15~0.99` 随音乐起伏持续非零；对照 `.tmp/ToneTest.cs` 440Hz 正弦验证电平表可信。此前恒 0 只因媒体卡停在暂停态（用户 m03160 点播放后即出声）。
 
 ### 10.2 元数据 / 进度条 / DACP 控制（提交 `1d91af7`、`3fd62f4`）
@@ -223,7 +223,7 @@ WARN miaird::audio::ap2_std::output 标准 AP2 进度下发失败: SET_PARAMETER
 - **Track Info 不随切歌更新（m03207）**：根因 `classic.rs` 两处 `tokio::select! { biased; }` 把 `meta_tick.tick()` 放在 `pcm_rx.recv()` 之后，PCM 每 8ms 就绪致 meta_tick 无限饿死。修复=移到 chunk 之前。真机切歌 `input keyevent 87` 后元数据立即更新（`温柔/五月天`→`Lydia/F.I.R.`→`后会无期/G.E.M.`）。
 - **进度条单位错误（m03519）**：`set_progress` 渡毫秒，但协议行是 44100Hz 采样帧时间戳（`Shairport4w.cpp:625` `(end-start)/m_lfFreq`）。修复=毫秒×44100/1000 换算；面板 `--:--`→`-01:20/02:43` 且随时间推进。
 - **播放控制键不可点（m03519）**：实现 DACP 服务端（`miaird/src/dacp.rs` 新建约 300 行，`/ctrl-int/1/*` axum + `_dacp._tcp` mDNS 由 `lyra/server.rs` 广播 + DACP-ID 头逐层注入 RAOP）。真机 curl `GET /ctrl-int/1/pause`→200、面板 7 控制键 `enabled=True`。
-  - **遗留（环境限制，非代码 bug）**：Shairport4w 点按钮需解析 DACP hostname `A95000FB.local`，但 Windows `getaddrinfo` 不走 Bonjour → `No such host`。`dns-sd -G v4` 能解析，libraop 用 mDNS 解析后的 **IP** 直连（`raop_server.c:672-687` `search_remote_cb` 用 `s->addr`），写 `.tmp/dacp_sim2.py` 模拟合规客户端 → `P13C pause: HTTP/1.1 200 OK`，证明 **DACP 协议层正确、正规客户端可用**；仅 Shairport4w 自身 `MyDNSServiceResolveReply`→Winsock getaddrinfo 的实现缺陷。绕过需 hosts 加 `192.168.50.251 A95000FB.local`（管理员权限）。
+  - **遗留（环境限制，非代码 bug）**：Shairport4w 点按钮需解析 DACP hostname `<dacp-host>.local`，但 Windows `getaddrinfo` 不走 Bonjour → `No such host`。`dns-sd -G v4` 能解析，libraop 用 mDNS 解析后的 **IP** 直连（`raop_server.c:672-687` `search_remote_cb` 用 `s->addr`），写 `.tmp/dacp_sim2.py` 模拟合规客户端 → `P13C pause: HTTP/1.1 200 OK`，证明 **DACP 协议层正确、正规客户端可用**；仅 Shairport4w 自身 `MyDNSServiceResolveReply`→Winsock getaddrinfo 的实现缺陷。绕过需 hosts 加 `192.168.50.<n> <dacp-host>.local`（管理员权限）。
 
 ### 10.3 TV 腿：SHIELD `io.github.jqssun.airplay` v0.0.36 版本判定（回应 m04162）
 
@@ -253,7 +253,7 @@ WARN miaird::audio::ap2_std::output 标准 AP2 进度下发失败: SET_PARAMETER
 
 ### 10.5 补充：标准 ANNOUNCE 亦被 501 拒绝（2026-11-29 Round 7）
 
-为排除"ANNOUNCE 501 是否也是发送格式问题"（类比 fp-setup 曾因 20 字节 vs 16 字节误判），用**标准明文 SDP**（`a=rtpmap:96 AppleLossless` + `a=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100`，无加密行）打 `rtsp://192.168.50.177:7000/<sid>`：
+为排除"ANNOUNCE 501 是否也是发送格式问题"（类比 fp-setup 曾因 20 字节 vs 16 字节误判），用**标准明文 SDP**（`a=rtpmap:96 AppleLossless` + `a=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100`，无加密行）打 `rtsp://192.168.50.<n>:7000/<sid>`：
 
 ```
 ANNOUNCE → RTSP/1.0 501 Not Implemented   (Server: AirTunes/220.68)
@@ -262,31 +262,31 @@ logcat: Sender connected (1) → Sender disconnected (0) → video_flush
 
 对比 fp-setup（16 字节即返 142B FPLY M2 正确响应），ANNOUNCE 的 501 是**真实协议级拒绝**，非格式问题。**最终判定：jqssun app 确实不实现标准 RAOP 的 ANNOUNCE 端点，不能作为标准 AirPlay 1 发送端的验证载体。** 结合其无 `fex`/`protovers`/AP2 特征位（非 AP2）、唯一可用私有 et=3 FairPlay v3，以及 SHIELD 无其它接收端可装、GitHub API 限流拉不到替代 APK——TV 腿在本环境无可打通的合格接收端，结论维持 §10.3：以 Shairport4w（标准 RAOP et=1）端到端验证作为 AirPlay 1 兼容性证据。
 
-### 10.6 补充：`横塘的电视`(aircast MiTV) 亦不支持标准 RAOP 会话建立（2026-11-29 Round 7）
+### 10.6 补充：`<test-tv>`(aircast MiTV) 亦不支持标准 RAOP 会话建立（2026-11-29 Round 7）
 
-继续排查 TV 腿时发现网络里还有第二个 TV 侧 AirPlay 接收端——`横塘的电视`（mDNS: `MITV.local` / `192.168.50.50` / **_raop SRV port=47000_**，TXT `am=AppleTV3,2` `et=0,3,5` `vs=220.68` `ft=0x527FFFF7,0x1E`；`_airplay._tcp` `features=0x527FFFF7,0x1E` **无 fex/protovers/gcgl**，即 AP1 非 AP2）。这是 HAOS 上的 aircast（philippe44 AirConnect/airstream 派生，收 AirPlay 再转 Cast→SHIELD）。
+继续排查 TV 腿时发现网络里还有第二个 TV 侧 AirPlay 接收端——`<test-tv>`（mDNS: `MITV.local` / `192.168.50.<n>` / **_raop SRV port=47000_**，TXT `am=AppleTV3,2` `et=0,3,5` `vs=220.68` `ft=0x527FFFF7,0x1E`；`_airplay._tcp` `features=0x527FFFF7,0x1E` **无 fex/protovers/gcgl**，即 AP1 非 AP2）。这是 HAOS 上的 aircast（philippe44 AirConnect/airstream 派生，收 AirPlay 再转 Cast→SHIELD）。
 
-用**已验证可用的 miaird classic RAOP 发送端**（`MIAIR_RAOP_ENCRYPT` 逻辑，同一套经 Shairport4w 真机验证的代码）指向 `classic://192.168.50.50:47000` 实测：
+用**已验证可用的 miaird classic RAOP 发送端**（`MIAIR_RAOP_ENCRYPT` 逻辑，同一套经 Shairport4w 真机验证的代码）指向 `classic://192.168.50.<n>:47000` 实测：
 ```
-classic RAOP 原生协商开始: 接收端 192.168.50.50:47000
+classic RAOP 原生协商开始: 接收端 192.168.50.<n>:47000
 classic RAOP → ANNOUNCE .../3420145515（body=615B）  ← ANNOUNCE 200 OK（4 个头，body=0B）
 classic RAOP → SETUP .../stream（Transport: RTP/AVP/UDP;unicast;interleaved=0-1;mode=record;control_port=52477;timing_port=43111）
 classic RAOP 输出结束: ... SETUP .../stream 返回 HTTP 400 Bad Request（body=）
 ```
-- `GET /info`：`features=130367356919`、`model=AppleTV3,2`、`name=横塘的电视`、`audioFormats` type 100/101（ALAC）、1920×1080。
+- `GET /info`：`features=130367356919`、`model=AppleTV3,2`、`name=<test-tv>`、`audioFormats` type 100/101（ALAC）、1920×1080。
 - 手探（带完整 `Client-Instance`/`DACP-ID`/`Active-Remote` 头）对该服务器 ANNOUNCE 恒返回非标状态行 `RTSP/1.0 2419075440`（`Connection: close`），SETUP 四种 Transport 变体（UDP no-interleaved / UDP server_port / TCP interleaved / UDP plain）**全部 400**。
 
-**最终判定（TV 腿）**：本环境两台可用 TV 侧接收端均无法完成标准 RAOP 会话建立——SHIELD jqssun 是私有 `et=3` FairPlay v3（ANNOUNCE 501）；`横塘的电视` aircast 是 shairport 派生怪实现（ANNOUNCE 200 但 SETUP 恒 400）。无替代接收端 APK，GitHub/codeload 网络受限拉不到源码分析。**TV 腿在本环境无合格标准 RAOP 接收端可用；AirPlay 1 兼容性以 Shairport4w（标准 RAOP et=1）端到端验证结果为准。** 为让 aircast 出声需逆向其非标 RTSP/SETUP 细节，属偏离"标准 AirPlay1+2 兼容"目标的糊弄动作，不做。
+**最终判定（TV 腿）**：本环境两台可用 TV 侧接收端均无法完成标准 RAOP 会话建立——SHIELD jqssun 是私有 `et=3` FairPlay v3（ANNOUNCE 501）；`<test-tv>` aircast 是 shairport 派生怪实现（ANNOUNCE 200 但 SETUP 恒 400）。无替代接收端 APK，GitHub/codeload 网络受限拉不到源码分析。**TV 腿在本环境无合格标准 RAOP 接收端可用；AirPlay 1 兼容性以 Shairport4w（标准 RAOP et=1）端到端验证结果为准。** 为让 aircast 出声需逆向其非标 RTSP/SETUP 细节，属偏离"标准 AirPlay1+2 兼容"目标的糊弄动作，不做。
 
-**补充：SETUP 路径假设亦被证伪**。曾假设 aircast 要求 SETUP 复用 ANNOUNCE 会话 URL（`/{session_id}`）而非 `/stream`，遂临时加诊断开关 `MIAIR_RAOP_SETUP_SESSION_URL=1` 实测：`SETUP rtsp://192.168.50.50:47000/2845736947`（会话路径）**仍返回 HTTP 400 Bad Request**。即 aircast 对 `/stream` 与 `/{session_id}` 两种路径、四种 Transport 变体（UDP no-interleaved / UDP server_port / TCP interleaved / UDP plain）、有/无 et=1 加密全部拒绝 SETUP，仅 ANNOUNCE 恒 200。TV 腿到此穷举完毕、正式结案（诊断开关已撤销）。
+**补充：SETUP 路径假设亦被证伪**。曾假设 aircast 要求 SETUP 复用 ANNOUNCE 会话 URL（`/{session_id}`）而非 `/stream`，遂临时加诊断开关 `MIAIR_RAOP_SETUP_SESSION_URL=1` 实测：`SETUP rtsp://192.168.50.<n>:47000/2845736947`（会话路径）**仍返回 HTTP 400 Bad Request**。即 aircast 对 `/stream` 与 `/{session_id}` 两种路径、四种 Transport 变体（UDP no-interleaved / UDP server_port / TCP interleaved / UDP plain）、有/无 et=1 加密全部拒绝 SETUP，仅 ANNOUNCE 恒 200。TV 腿到此穷举完毕、正式结案（诊断开关已撤销）。
 
 ### 10.7 HyperOS3 平板端到端投送验收（2026-11-29，提交 `854a372` + `8f8d740`）
 
-**第一幕：平板发现修复（`854a372`）**。Xiaomi Pad 6 Pro（HyperOS3 OS3.0.7.0，192.168.50.25）picker 只列本机+真音箱。取证链：平板 mDNS 查询与 miaird 应答均正常；MPT/KCP sync→ECDH→加密逻辑连接（client_channel=1464/1465）→0x21 加密帧全部成功；停滞点为 54B 控制握手 `0101ffff 0000002e …`（MIUI 手机是 30B），被 `control_frame_handler` 的 `len==30` 硬校验静默丢弃。放宽为 `len>=8 && 前缀 0101ffff` 后平板 picker 列出 P13A/B/C 全部三台；tcpdump 证实平板→.251/.252/.253:8899 各 8 包（199/78/24B）、三实例各回 8 包（224/78/24B），完全对称。
+**第一幕：平板发现修复（`854a372`）**。<test-pad>（HyperOS3 OS3.0.7.0，192.168.50.<n>）picker 只列本机+真音箱。取证链：平板 mDNS 查询与 miaird 应答均正常；MPT/KCP sync→ECDH→加密逻辑连接（client_channel=1464/1465）→0x21 加密帧全部成功；停滞点为 54B 控制握手 `0101ffff 0000002e …`（MIUI 手机是 30B），被 `control_frame_handler` 的 `len==30` 硬校验静默丢弃。放宽为 `len>=8 && 前缀 0101ffff` 后平板 picker 列出 P13A/B/C 全部三台；tcpdump 证实平板→.251/.252/.253:8899 各 8 包（199/78/24B）、三实例各回 8 包（224/78/24B），完全对称。
 
 **第二幕：投送后无声 → 节流 Zeno 死锁定位与修复（`8f8d740`）**。平板投 P13C 后 RAOP 会话全通（同步误差 386µs、元数据「云水禅心/李迩泰」下发正常）但接收端零 RTP、Windows 端点峰值恒 0。证据链：
 1. 跨主机 UDP 对照（服务器→Windows:6001）通，排除网络/防火墙；
-2. 服务器 tcpdump 15s 窗口 **0 个 UDP 发往 192.168.50.10**——发送端根本没发包；
+2. 服务器 tcpdump 15s 窗口 **0 个 UDP 发往 192.168.50.<n>**——发送端根本没发包；
 3. 日志持续刷 `classic RAOP 节流: 丢弃过时缓冲帧 N（落后 1.19~1.23s）`，丢弃速率 ≈ 125 包/s == 实时到达速率，滞后值**稳定不收敛**；
 4. PCM 捕获文件按实时增长（188416B/s）——生产端正常，是**节流器把整个流丢光**。
 
@@ -295,7 +295,7 @@ classic RAOP 输出结束: ... SETUP .../stream 返回 HTTP 400 Bad Request（bo
 **第三幕：修复后平板实际投送验收（决定性通过）**。平板控制中心选 P13C，小米音乐 `state=PLAYING(3)`：
 ```
 MiPlay 检测到非静音 PCM: 输入后 24580ms, peak=175
-classic RAOP 首帧已发送: seq=1 ts=0 → 192.168.50.10:6004
+classic RAOP 首帧已发送: seq=1 ts=0 → 192.168.50.<n>:6004
 classic RAOP sync 已发送: ts=983488 → 1028544 → 1072896 → 1116192 → 1157376（每秒 +44100 递增）
 classic RAOP 节流: 连续丢弃 64 包仍落后 0.62s，重锚墙钟接受延迟   ← 停顿自愈，不再锁死
 /api/health {"ok":true,...,"sessions":1,"outputAlive":1,"lastOutputSecondsAgo":0}
@@ -325,7 +325,7 @@ Windows `IAudioMeterInformation` 渲染端点峰值连续采样：`0.418928 → 
 
 - 关联采样方法：`.tmp/PeakSample.cs`（200ms 粒度 IAudioMeterInformation）与 `docker logs` 事件时间戳对齐。
 - 修复前证据：11:57:56 Pause/Resume 风暴（净静音 355ms）；11:58:21–27.6 **丢弃 50 包 ≈ 400ms 内容**（pace 死区：批量重锚阈值与逐包 Drop 阈值差 `PACE_LEAD` 50ms，(450,500]ms 滞后区间成片丢帧）。
-- 修复后（镜像 `b5d1a29da76e`，平板 49739b98 投 P13C）：75s 窗口 `丢弃过时缓冲帧`=0；5×Pause 被 300ms 确认窗吞掉（「暂停抖动已吞掉…无静音缺口」）；播放窗口峰值采样 0 归零（峰值 0.99987）；重锚 4 次全部不丢帧；同步误差 787µs。
+- 修复后（镜像 `b5d1a29da76e`，平板 <pad-serial> 投 P13C）：75s 窗口 `丢弃过时缓冲帧`=0；5×Pause 被 300ms 确认窗吞掉（「暂停抖动已吞掉…无静音缺口」）；播放窗口峰值采样 0 归零（峰值 0.99987）；重锚 4 次全部不丢帧；同步误差 787µs。
 - 结论：卡顿两根因（成片丢帧 + Pause 抖动静音）均已消除；残余重锚（供给结构性停顿，不丢帧）对听感无影响。
 
 ### 10.11 丢拍根因定位与修复（2026-11-29）：TsDecryptor 跨 RTP 帧不解密加密前缀（提交 `be1b554`）
@@ -333,7 +333,7 @@ Windows `IAudioMeterInformation` 渲染端点峰值连续采样：`0.418928 → 
 - 用户反馈「卡顿没了但是出现了丢拍」（m06344）。逐层剥离测量：ffmpeg 对干净 AAC-TS 输出 100.05%（参数无罪）→ 平板 TCP/TS/PES/PTS 全部 100% 实时（供给无罪）→ ffmpeg 解码输出仅 90.4-95.3% → **缺口在解密层**。
 - 根因：音频 PES（加密前缀 256B）约 20% 跨 `decrypt()` 调用边界（straddle 实测 555/2776），旧实现只回写 `span.live` 的明文 → PES 头部 256B 加密前缀以密文喂给 ffmpeg → AAC 帧解不出 → 输出长期 ~93% 实时 → 接收端 2.25s 缓冲周期性饥饿（每次 2.2s 静音 = 丢拍）。
 - 修复：未完成 PES 的整包 TS 扣留（`pending_ts`），下次调用前置重解析（延迟 ≈24ms）；附带修复 pes_completed 双计数。
-- 真机验收（平板 49739b98 投 P13C → Shairport4w，镜像 `44c948c6d0f5`）：60s WAV 速率 **99.98%**（修复前 91.9%）；**120s 速率 100.00%**（23,040,000B 恰等于 120×192000）；丢弃/队列满/重锚全部 **0**；峰值采样 150/150 无静音（修复前每 25-46s 一次 2.2s 静音窗）；Pause 抖动 2 次全被吞；会话稳定。解密统计 pes_completed=decrypted_prefixes（100% 解密）。
+- 真机验收（平板 <pad-serial> 投 P13C → Shairport4w，镜像 `44c948c6d0f5`）：60s WAV 速率 **99.98%**（修复前 91.9%）；**120s 速率 100.00%**（23,040,000B 恰等于 120×192000）；丢弃/队列满/重锚全部 **0**；峰值采样 150/150 无静音（修复前每 25-46s 一次 2.2s 静音窗）；Pause 抖动 2 次全被吞；会话稳定。解密统计 pes_completed=decrypted_prefixes（100% 解密）。
 
 ### 10.12 起播延迟优化（2026-11-30）：6.7s → ~3.9s（提交 `2eb1a23`）
 

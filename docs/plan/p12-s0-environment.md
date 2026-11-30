@@ -8,7 +8,7 @@
 
 ## 1. 最终选定方案
 
-**官方 Docker 镜像 `mikebrady/shairport-sync:5.6.3`，部署在服务器（ssh `Home-PVE-iStoreOS`）上，用 `--network host`。**
+**官方 Docker 镜像 `mikebrady/shairport-sync:5.6.3`，部署在服务器（ssh `<deploy-host>`）上，用 `--network host`。**
 
 - Pull 结果：Digest `sha256:8ae074fc6ca71dc9e52789afc21e59319d878efe5b06d2ac4e9a08db78ad329c`。
 - 版本串（verbatim）：
@@ -25,7 +25,7 @@
 ## 2. 完整可复现启动命令（服务器）
 
 ```bash
-ssh Home-PVE-iStoreOS 'docker rm -f sp-ap2b >/dev/null 2>&1; docker run -d --network host --name sp-ap2b -e ENABLE_AVAHI=1 mikebrady/shairport-sync:5.6.3 --service-type=airplay2 -a P12S0Recv -v -o stdout -p 7000 -- output_rate=44100 output_format=S16_LE output_channels=2'
+ssh <deploy-host> 'docker rm -f sp-ap2b >/dev/null 2>&1; docker run -d --network host --name sp-ap2b -e ENABLE_AVAHI=1 mikebrady/shairport-sync:5.6.3 --service-type=airplay2 -a P12S0Recv -v -o stdout -p 7000 -- output_rate=44100 output_format=S16_LE output_channels=2'
 ```
 
 要点 / 坑：
@@ -33,10 +33,10 @@ ssh Home-PVE-iStoreOS 'docker rm -f sp-ap2b >/dev/null 2>&1; docker run -d --net
 1. **必须 `--network host`**。bridge 网络下即使 `--dns 114.114.114.114` / `223.5.5.5`，容器仍 `Temporary failure in name resolution`；host 网络下 `getent hosts deb.debian.org` 成功。（宿主 `/etc/resolv.conf` nameserver=127.0.0.1，Docker bridge 的 DNS 转发不通。）
 2. **必须 `-e ENABLE_AVAHI=1`**（默认值）。设为 0 时 run.sh 死等 `/var/run/avahi-daemon/pid`，每 5 s 打印 `Warning: avahi is not running`，NQPTP/AP2 起不来。
 3. host 上已有多个 avahi-daemon / miaird 占用 UDP 5353，但容器内 avahi 用 host 网络仍可广播（见 §3 mDNS 证据）；TCP 7000 空闲可用。
-4. 看日志：`ssh Home-PVE-iStoreOS 'docker logs -f sp-ap2b'`。
-5. 容器内端口核对：`ssh Home-PVE-iStoreOS 'docker exec sp-ap2b netstat -tulpn'` → TCP `0.0.0.0:7000` LISTEN（shairport-sync），UDP 319/320 由 nqptp 绑定。
+4. 看日志：`ssh <deploy-host> 'docker logs -f sp-ap2b'`。
+5. 容器内端口核对：`ssh <deploy-host> 'docker exec sp-ap2b netstat -tulpn'` → TCP `0.0.0.0:7000` LISTEN（shairport-sync），UDP 319/320 由 nqptp 绑定。
 
-停止/清理：`ssh Home-PVE-iStoreOS 'docker rm -f sp-ap2b'`。
+停止/清理：`ssh <deploy-host> 'docker rm -f sp-ap2b'`。
 
 ---
 
@@ -56,7 +56,7 @@ shairport.c:3485 player name is "P12S0Recv".
 
 mDNS：`avahi-browse -at` 可见 `961EAD77B4BD@P12S0Recv _raOP._tcp local`（br-lan / vlan1 均广播；实际为 `_raop._tcp`）。
 
-发现/连接：本机 `pyatv 0.18.0` 扫到 `P12S0Recv@192.168.50.254`（也见 `10.0.0.2`），`pyatv.connect()` 成功，metadata 读到 `Media type: Unknown / Device state: Idle`。
+发现/连接：本机 `pyatv 0.18.0` 扫到 `P12S0Recv@192.168.50.<n>`（也见 `10.0.0.2`），`pyatv.connect()` 成功，metadata 读到 `Media type: Unknown / Device state: Idle`。
 
 ⇒ 接收端本身（容器、AP2 模式、NQPTP 319/320、mDNS、RTSP 7000、pyatv 可连）**全部 PASS**。
 
@@ -157,8 +157,8 @@ RTP 到达但 ALAC 解码报 `AVERROR_INVALIDDATA`（-1094995529），**这是 p
 
 ## 7. 环境信息速查
 
-- 工作目录：`E:\Project\miair_play`；服务器：`ssh Home-PVE-iStoreOS`（iStoreOS 6.6.119 x86_64，Docker 27.3.1）。
-- 服务器宿主 IP：`192.168.50.2` 及 `.250`–`.254` 别名；容器 host 网络看到 `10.0.0.2`。
+- 工作目录：`E:\Project\miair_play`；服务器：`ssh <deploy-host>`（iStoreOS 6.6.119 x86_64，Docker 27.3.1）。
+- 服务器宿主 IP：`192.168.50.<n>` 及 `.250`–`.254` 别名；容器 host 网络看到 `10.0.0.2`。
 - 本机（Windows）Python 3.10.6，pip 23.1.2，索引 `https://mirror.nju.edu.cn/pypi/web/simple`（可达）。
 - 本机已装：pyatv 0.18.0、cryptography 50.0.2、zeroconf、ifaddr；`srptools` 已降级到 1.0.0（2.0.0 与 pyatv 0.18 不兼容：`TypeError: SRPClientSession.__init__() takes 2 positional arguments but 3 were given`，见 `pyatv/auth/hap_srp.py:147` / `pyatv/protocols/airplay/srp.py:159`）。
 - 测试素材：`downloads/test_tone.wav`。

@@ -31,7 +31,7 @@ confidence-rules: A=源码/官方直接证实；B=真机/多源证实；C=单源
 
 | 项 | 内容 | 置信度 |
 | --- | --- | --- |
-| 真机实测 | 多轮真机（Mi 10 Pro/MIUI 12 → S12/LX06）均为 `$`+channel+u16BE；CastFabric 的 24-bit 口径从未在真机出现 | B |
+| 真机实测 | 多轮真机（<test-phone>/MIUI 12 → S12/LX06）均为 `$`+channel+u16BE；CastFabric 的 24-bit 口径从未在真机出现 | B |
 | 本次改动 | `MediaFrameBuffer` 首帧双格式探测：u16 优先；若只有 `$`+24bitBE 能对上下一帧头则切换并锁定，日志 `媒体分帧检测为 24-bit 长度格式` | A（代码） |
 | 验收 | 正常投送不受影响（u16 路径回归通过）；24-bit 日志行出现即证明对端是报告口径 | 待真机 |
 
@@ -51,7 +51,7 @@ confidence-rules: A=源码/官方直接证实；B=真机/多源证实；C=单源
 - S2-04：Open 前置告警不拒绝——P8 已做，本轮核对无回退。
 - S2-06：needLrc 默认 0——P8 已做，本轮核对无回退。
 
-## 6. 真机门禁记录（2026-11-19 01:43–01:57，Mi 10 Pro MIUI12 → SHIELD .253 classic）
+## 6. 真机门禁记录（2026-11-19 01:43–01:57，<test-phone> MIUI12 → SHIELD .253 classic）
 
 | 项 | 操作 | 服务器日志 | 接收端证据 | 结论 |
 | --- | --- | --- | --- | --- |
@@ -64,7 +64,7 @@ confidence-rules: A=源码/官方直接证实；B=真机/多源证实；C=单源
 
 > 手机状态判读：`dumpsys media_session` state 值与实际不符，以服务器 wav 增长 + SHIELD `dumpsys audio` player 生命周期为准。
 
-## 7. P11 原生 RAOP 补测（2026-11-19 21:55–21:58，Mi 10 Pro → shairtest/shairport 3.3.8）
+## 7. P11 原生 RAOP 补测（2026-11-19 21:55–21:58，<test-phone> → shairtest/shairport 3.3.8）
 
 P11 以原生 Rust RAOP 发送端（`MIAIR_CLASSIC_NATIVE=1`，无 `raop_play` 子进程）复测，策略与上表（子进程路径的"长暂停重建会话"）不同：暂停期间改为**静音保活**，恢复时 FLUSH，彻底不做 teardown/reconnect。详细阶段记录见 `docs/plan/phase-p11-record.md`。
 

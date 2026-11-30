@@ -17,7 +17,7 @@
 - 设置写路径 `web.rs:803-845`：从 `json!({})`（`:808`）起新对象，**整文件覆盖**；无端口范围/枚举校验；`std::fs::write` 非原子（`:843`）；写失败仍返回 HTTP 200 `{ok:false}`（`:845`）。
 - 生效面分裂：`webPort` 只读 env（`web.rs:786`，来源 `main.rs:57-60` + `compose:47=18080`）；默认 auto 模式下 saved `speakerName`/`outputTarget` 不参与（`main.rs:107-128`）；`captureEnabled` 是启动恒 true 的 AtomicBool（`web.rs:225`），`put_settings` 只改运行时（`:834-837`），重启不恢复（`:787` 只读运行时）；`controlPort` 是唯一全局生效的 saved 字段且需重启（`Settings.tsx:105`）。
 - 实例生命周期：`instance.rs` Manager 为全局 `OnceLock`（`:34-38`），`apply_desired` 按 address 差量收敛并重启变化实例（`:57-129`），`spawn_instance`（`:131-202`），失败 30s 重试（`:222-241`）；`identity.rs` 的 MAC/ID 派生由 `tests/identity.rs` 9 项覆盖（A）。
-- `Settings.tsx:73/82/93` 提供上述三字段，无 webPort 输入框；`:93` 提示「逗号分隔，可加 ap2@/classic@ 前缀」与实际不符（实例分隔符 `;`，协议前缀 `classic://`/`ap2://`/`auto://`，见 `main.rs:110`、`miaird/src/miplay/media.rs` 输出分支）；`:182` 硬编码「192.168.50.2 · Docker 27.3.1」。
+- `Settings.tsx:73/82/93` 提供上述三字段，无 webPort 输入框；`:93` 提示「逗号分隔，可加 ap2@/classic@ 前缀」与实际不符（实例分隔符 `;`，协议前缀 `classic://`/`ap2://`/`auto://`，见 `main.rs:110`、`miaird/src/miplay/media.rs` 输出分支）；`:182` 硬编码「192.168.50.<n> · Docker 27.3.1」。
 
 ### Web / API
 - `web.rs:856-871` 共 11 条 `.route` + fallback（9 个 `/api/*` 路径），监听 `0.0.0.0:port`（`:871`）；无鉴权、无 CORS、无限流、无请求 ID。

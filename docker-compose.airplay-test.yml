@@ -1,7 +1,7 @@
-# 本机出声的 AirPlay 测试接收端（跑在 192.168.50.2，host 网络）
+# 本机出声的 AirPlay 测试接收端（跑在 192.168.50.<n>，host 网络）
 # 完整自管: dbus/avahi + shairport-sync classic → stdout PCM → socat 导出 TCP 9999
-# Windows 本机: python -m miair_play.tools.pcm_player --host 192.168.50.2 --port 9999
-# 直连模式: raop_play -p 5000 192.168.50.2 -（不依赖 mDNS 发现）
+# Windows 本机: python -m miair_play.tools.pcm_player --host 192.168.50.<n> --port 9999
+# 直连模式: raop_play -p 5000 192.168.50.<n> -（不依赖 mDNS 发现）
 services:
   shairport-test:
     build:

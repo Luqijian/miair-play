@@ -73,7 +73,7 @@ MiAirPlay 把局域网里的 **AirPlay 设备**（SHIELD/AirCast、电视、PC �
 | 约束 | 内容 | 现状 |
 | --- | --- | --- |
 | 语言 | 桥接程序尽可能 Rust；Rust 无法满足再用 C/C++；保证性能 | Rust 10,421 行 + C（libraop/KCP/ffmpeg） |
-| 交付 | 容器化部署到 iStoreOS（192.168.50.2），WebUI 管理 | 已达成（镜像 172MB，分层构建 34s） |
+| 交付 | 容器化部署到 iStoreOS（192.168.50.<n>），WebUI 管理 | 已达成（镜像 172MB，分层构建 34s） |
 | 真机 | 每阶段必须真机门禁（手机妙播 → 虚拟设备 → 实际出声/元数据） | P0–P7 已按此推进 |
 | 回滚 | 保留 Python 0.2.0 镜像可回滚 | 已保留 |
 | 产品取舍 | 不做“歌名+歌手在线匹配封面”；手机妙播元数据本身无封面 | 已确认 |
@@ -101,11 +101,11 @@ MiAirPlay 把局域网里的 **AirPlay 设备**（SHIELD/AirCast、电视、PC �
 ### 2.2 运行形态与部署
 
 ```
-iStoreOS 192.168.50.2 (/root/docker/miair_play)
+iStoreOS 192.168.50.<n> (/root/docker/miair_play)
 └── docker compose: 容器 miaird（network_mode: host, image miair-play:0.3.0）
-    ├── 自动模式：发现局域网 AirPlay 设备 → 每设备分配虚拟 IP（192.168.50.250–254）
+    ├── 自动模式：发现局域网 AirPlay 设备 → 每设备分配虚拟 IP（192.168.50.<n>–254）
     │   └── 每个实例：Lyra(56666) + 5355 应答 + MiPlay 8899 接收 + AirPlay 输出任务
-    ├── WebUI http://192.168.50.2:18080（axum REST + SSE + React 静态资源）
+    ├── WebUI http://192.168.50.<n>:18080（axum REST + SSE + React 静态资源）
     └── /data（devices.json、settings.json、封面缓存、抓包 WAV）
 真机侧：手机妙播（MiPlay）→ 虚拟音箱；SHIELD/AirCast(.177) 走 classic；PC 接收器走“私有 AP2”
 ```
@@ -195,7 +195,7 @@ iStoreOS 192.168.50.2 (/root/docker/miair_play)
 | 编译镜像 rust 1.83 | iStoreOS 代理唯一可达；edition2024 依赖不可用（clap 已移除） | 新依赖必须兼容 1.83，且需 vendored |
 | 依赖锁定 | `uuid 1.17.0/tokio 1.43.0/indexmap 2.7.0/zeroize 1.8.1/socket2 0.5.9/base64ct 1.6.0/backtrace 0.3.74` | 升级需单独评估，不能顺手 `cargo update` |
 | vendored crates | 171 个；**无** `chacha20poly1305`、`tokio-util`、`srp`、`plist`、`mdns`、`rubato`、`rsa` | 目标架构若依赖这些需先 vendoring 评估 |
-| 构建网络 | `docker build --network host`；外网走 SOCKS5 `socks5://192.168.50.2:7893` | CI/依赖获取受限 |
+| 构建网络 | `docker build --network host`；外网走 SOCKS5 `socks5://192.168.50.<n>:7893` | CI/依赖获取受限 |
 | 服务器磁盘 | `/tmp` 1.9G tmpfs；镜像分层；`tar xzf` 只增不删 | 大重构产物要控制体积 |
 | 契约验证 | classic 用 shairport-sync **3.3.8**（勿用 4.x）；`scripts/pcm_tcp_player.py` 听流 | 验收工装固定 |
 | 真机阻塞 | HAOS AirCast 插件缓存 SHIELD 旧 IP；需用户重启插件 | P8/P9 真机门禁要等用户操作 |
@@ -203,8 +203,8 @@ iStoreOS 192.168.50.2 (/root/docker/miair_play)
 ### 2.8 需记录的环境差异（不阻塞，但写入验收记录）
 
 - 指纹：交接方 `8211432f84a7` vs 本机 `958efb4bdf2e`（算法一致、采样不同）。
-- 本机：rustc/cargo 1.100.0、node v26.13.1、Python 3.10.6、ffmpeg 7.1、adb 有 `b9106c1` 与 `192.168.50.177:5555`。
-- 服务器：SSH `Home-PVE-iStoreOS` 可用；容器 `miaird`、WebUI `http://192.168.50.2:18080`。
+- 本机：rustc/cargo 1.100.0、node v26.13.1、Python 3.10.6、ffmpeg 7.1、adb 有 `<phone-serial>` 与 `192.168.50.<n>:5555`。
+- 服务器：SSH `<deploy-host>` 可用；容器 `miaird`、WebUI `http://192.168.50.<n>:18080`。
 
 ---
 
@@ -723,7 +723,7 @@ cd E:/Project/miair_play
 cargo test --manifest-path miaird/Cargo.toml
 cargo clippy --manifest-path miaird/Cargo.toml -- -D warnings
 # 服务器（需 SSH 到 iStoreOS；只读）
-ssh Home-PVE-iStoreOS 'docker ps --filter name=miaird; docker logs --tail 100 miaird'
+ssh <deploy-host> 'docker ps --filter name=miaird; docker logs --tail 100 miaird'
 ```
 
 ---

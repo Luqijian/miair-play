@@ -7,7 +7,7 @@
 # （虚拟 IP 从 .250 起按需分配，名字透传真音箱名），映射在 WebUI「设备」页编辑。
 #
 # 静态模式（兼容旧配置）：设置 MIAIR_INSTANCES 后完全按 env 装配，不做自动桥接：
-#   MIAIR_INSTANCES="A@192.168.50.252@192.168.50.10:5000;B@192.168.50.253@classic://192.168.50.2:5000"
+#   MIAIR_INSTANCES="A@192.168.50.<n>@192.168.50.<n>:5000;B@192.168.50.<n>@classic://192.168.50.<n>:5000"
 # 一次性迁移：自动模式首启且 mappings.json 不存在时，会把 env 实例导入映射表，
 # 之后可从 compose 移除 MIAIR_INSTANCES。
 #
@@ -20,8 +20,8 @@
 # 镜像 miair-play:0.2.0 仍保留在本地，如需临时回滚可手工 run：
 #   docker run -d --name miair-play-rollback --network host \
 #     -v /root/docker/miair_play/data:/data miair-play:0.2.0 \
-#     --name MiAirPlay-Test --address 192.168.50.250 \
-#     --raop-mode classic --raop-target 192.168.50.2:5000 --capture-dir /data
+#     --name MiAirPlay-Test --address 192.168.50.<n> \
+#     --raop-mode classic --raop-target 192.168.50.<n>:5000 --capture-dir /data
 
 services:
   miaird:

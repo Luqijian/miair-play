@@ -135,7 +135,7 @@ goal: goal-8354756f
 
 ### S0/真机门禁第一次失败：470 Connection Authorization Required
 
-真机（Mi 10 Pro → P12Test ap2std://192.168.50.2:7000 = shairport-sync 5.6.3）：
+真机（<test-phone> → P12Test ap2std://192.168.50.<n>:7000 = shairport-sync 5.6.3）：
 `[step2] pair-setup 失败: pair-setup 非 200: "RTSP/1.0 470 Connection Authorization Required"`。
 
 根因（对照 pyatv 客户端 `protocols/airplay/auth/hap_transient.py` 与 `auth/hap_tlv8.py`）：
@@ -172,9 +172,9 @@ SRP 修复后链路全通（pair-setup→GET info→SETUP→RECORD→ALAC/元数
   于是实现 `ptp.rs`：`PtpMaster` 后台线程，bind 319/320 失败（nqptp 占用）时回退
   Linux raw socket（IP_HDRINCL，同机场景必须）。nqptp 主循环只处理
   `sender_port == receiver_port` 的单播包且按源 IP 匹配时钟表 → 时钟 IP 必须 =
-  RTSP 连接源 IP（192.168.50.2）。SETUP 后启动，TEARDOWN 后停止。
+  RTSP 连接源 IP（192.168.50.<n>）。SETUP 后启动，TEARDOWN 后停止。
 
-### 门禁结果（真机 Mi 10 Pro → P12Test → shairport-sync 5.6.3）
+### 门禁结果（真机 <test-phone> → P12Test → shairport-sync 5.6.3）
 
 - pair-setup（SRP transient）→ GET /info（initialVolume -24 生效）→ SETUP×2 → RECORD → 200
 - `Connection 2: synced by first packet`；audio block 5s 窗口 658→678（44.1kHz 满速持续）

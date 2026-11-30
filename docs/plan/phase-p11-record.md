@@ -56,13 +56,13 @@ build_sync_packet / build_timing_reply
 
 **最终方案（提交 `23f655d`，静音保活）**：暂停期间持续发静音帧（`NATIVE_PAUSE_KEEPALIVE=100ms`、`NATIVE_SILENCE_BYTES=1408×14`）维持会话活跃，恢复时 `flush()` 丢弃接收端缓冲的静音帧后继续真实音频，**彻底不做 teardown/reconnect**，从根上消除 453 竞争。暂停分支位于 `run_native_classic` 的 `select!`，初始化用循环外 `interval`（避免 biased + 音频持续就绪饿死 tick，同 P9 元数据 tick 教训）。
 
-## 5. 真机门禁（2026-11-19 21:55–21:58，Mi 10 Pro MIUI12 → shairtest/shairport 3.3.8）
+## 5. 真机门禁（2026-11-19 21:55–21:58，<test-phone> MIUI12 → shairtest/shairport 3.3.8）
 
-投送路径：手机选 P11Test@.252 → `classic://192.168.50.2:5000`（原生，无 `raop_play` 子进程）。
+投送路径：手机选 P11Test@.252 → `classic://192.168.50.<n>:5000`（原生，无 `raop_play` 子进程）。
 
 | 项 | 证据 | 结论 |
 | --- | --- | --- |
-| 会话建立 | `MiPlay OpenDevice`→`WFD RTSP 握手完成，会话 READY`→`classic RAOP 原生发送端已连接（无 raop_play 子进程）`→`首帧已发送 seq=1 ts=0 → 192.168.50.2:6003`；PCM 744300→1896044 | ✅ |
+| 会话建立 | `MiPlay OpenDevice`→`WFD RTSP 握手完成，会话 READY`→`classic RAOP 原生发送端已连接（无 raop_play 子进程）`→`首帧已发送 seq=1 ts=0 → 192.168.50.<n>:6003`；PCM 744300→1896044 | ✅ |
 | Pause-at-setup | `MiPlay Pause（媒体未开始，忽略）`；首帧正常推送 | 门控生效 ✅ |
 | Pause | `MiPlay Pause → 输出暂停` + `classic RAOP 暂停（原生：停送帧，会话保持）`；静音帧持续写入（PCM 5508972→6918380），无保活失败/453 | ✅ |
 | 长暂停恢复（18247ms） | `MiPlay Resume → 输出恢复` + `classic RAOP 恢复（原生，暂停 18247ms）`；**无 453/Unauthorized/重建/失败**；PCM 续增至 8910700；尾部 20000B 内 6274 个非静音采样 | ✅ 静音保活方案通过 |

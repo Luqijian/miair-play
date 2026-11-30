@@ -27,9 +27,9 @@
 - **`tar -xf` 只增不删**：从单文件拆成目录后，服务器上残留旧 `src/audio.rs`/`src/web.rs` 会触发 `E0761: file for module found at both`。部署脚本必须先 `rm -f` 被替换/移除的旧文件。
 - 服务器 rust 1.83 与本地 1.100 仍有差异，构建必须在服务器验证。
 
-## 4. 行为对等门禁（真机 · Mi 10 Pro → SHIELD/AirCast classic）
+## 4. 行为对等门禁（真机 · <test-phone> → SHIELD/AirCast classic）
 
-单设备投送 `.253`（`classic://192.168.50.153:35489`），会话建立：`sessions=1`、`classic RAOP 首个 PCM 块已推送 (3528B @44.1k)`。
+单设备投送 `.253`（`classic://192.168.50.<n>:35489`），会话建立：`sessions=1`、`classic RAOP 首个 PCM 块已推送 (3528B @44.1k)`。
 
 | 操作 | 期望日志 | 实测 |
 | --- | --- | --- |

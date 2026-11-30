@@ -322,7 +322,7 @@ offset  size  field
 手机是媒体源与时钟源，但它**不监听入站媒体流**：`Open` 载荷把手机自己的 RTSP 端点交给接收端——
 
 ```text
-wfd://192.168.50.166:39453?mirrorMode=1
+wfd://192.168.50.<n>:39453?mirrorMode=1
 ```
 
 （`control.py` 解析 regex；真机样本 37947/39453/41467，A。）

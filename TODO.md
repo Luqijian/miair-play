@@ -28,7 +28,7 @@
 |---|---|---|---|
 | ① | 服务器 `webui/dist` 停在 2026-11-18 旧版（`dist` 被 `.gitignore`，靠手工 scp 同步，之后所有镜像都打包旧 bundle）；`vite.config.ts` `emptyOutDir:false` 还堆了 14 个陈旧 hash 文件 | 本地重建 → 清陈旧 → 同步服务器 → 重建镜像 | ✅ 已部署 |
 | ② | **发现层 0 结果**：lyra 每实例 mDNS 监听、发现浏览 socket、事件监听共 7 个 socket 都绑 `0.0.0.0:5353` + `SO_REUSEPORT`。Linux 对每个入站数据报只投递给组内**一个** socket → 浏览窗口收不到应答（`browse entry` 0 条），且 3 个实例互相抢答对方虚拟 IP 的单播查询 | `miaird/src/lyra/server.rs`：每实例 rx 改绑**自身虚拟 IP:5353**；`miaird/src/discovery/airplay_names.rs`：浏览 socket 改绑**临时端口**（RFC 6762 §6.7 应答回源端口，不再竞争） | ✅ 已部署，`browse entry` 恢复 |
-| ③ | 目标在线判定匹配不上：`A 记录 == 应答源` 过严（本机 avahi 反射到虚拟 IP 别名 .251、Windows 从另一网卡 192.168.0.100 应答 → 真实地址 .2/.10 的 A 被丢）；`ap2std://` 前缀没剥，host 变成 `ap2std://192.168.50.2` | `airplay_names.rs`：保留全部私网 A 记录为候选 + 池地址让位；`miaird/src/web/mod.rs`：剥 `ap2std://`/`auto://` 前缀 | ✅ 已部署，classic 目标在线；AP2 目标见 §1.1 |
+| ③ | 目标在线判定匹配不上：`A 记录 == 应答源` 过严（本机 avahi 反射到虚拟 IP 别名 .251、Windows 从另一网卡 192.168.0.100 应答 → 真实地址 .2/.10 的 A 被丢）；`ap2std://` 前缀没剥，host 变成 `ap2std://192.168.50.<n>` | `airplay_names.rs`：保留全部私网 A 记录为候选 + 池地址让位；`miaird/src/web/mod.rs`：剥 `ap2std://`/`auto://` 前缀 | ✅ 已部署，classic 目标在线；AP2 目标见 §1.1 |
 
 ### 1.1 仍需做
 
@@ -62,7 +62,7 @@
 ## 4. TV 腿 — 已结案（记录结论，不再投入）
 
 - SHIELD `io.github.jqssun.airplay` v0.0.36：AirPlay 1 伪装 `AppleTV3,2`，标准 ANNOUNCE → 501，仅私有 `et=3` FairPlay v3 可用。
-- 「横塘的电视」= HAOS aircast（MITV.local 192.168.50.50:47000）：ANNOUNCE 200 但 SETUP 恒 400（含 session-URL 变体）。
+- 「<test-tv>」= HAOS aircast（MITV.local 192.168.50.<n>:47000）：ANNOUNCE 200 但 SETUP 恒 400（含 session-URL 变体）。
 - 两者都非标，为它们改发送端属偏离目标。要重开需用户拿到**标准 RAOP/AirPlay2 接收端**接电视（如 shairport-sync / owntone 的电视盒子）。
 
 ## 5. 代码与仓库卫生
@@ -84,7 +84,7 @@
 - [ ] `/tmp` tmpfs 被 PCM 捕获吃满已根治（`prune_old_captures`），但抓包 pcap 等手工产物仍会堆积；考虑把 `MIAIR_DATA_DIR` 默认指向非 tmpfs 或加磁盘水位告警。
 - [ ] WebUI 指标口径：`speakers[].online = sessions>0 && outputs_alive>0` 是入站口径，与 `airplayTargets[].online`（发现口径）含义不同，页面上未解释，易误读为「假健康」。建议分列「手机已连接」与「接收端可达」。
 - [ ] 长会话（>30 分钟）回归：`39253b6` 之前的 FLUSH 风暴/Err-spin 都是长会话才暴露；修复后最长连续验证约 25 分钟，建议做一次 1 小时 soak。
-- [ ] 手机 b9106c1 曾进入 sideload 状态不可用；多设备并发（手机 + 平板同时投不同实例）未系统测试。
+- [ ] 手机 <phone-serial> 曾进入 sideload 状态不可用；多设备并发（手机 + 平板同时投不同实例）未系统测试。
 
 ## 7. 建议的处理顺序
 
