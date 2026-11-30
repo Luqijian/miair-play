@@ -67,15 +67,15 @@
 
 ## 5. 代码与仓库卫生
 
-- [ ] **仓库根目录 30 个误入 git 的调试产物**：`.tmp_*.png`、`.tmp_*.xml`、`dbg.xml`（`git ls-files | grep -E "^(\.tmp_|dbg\.xml)"`），应 `git rm --cached` 并补 `.gitignore`。
-- [ ] `.workbuddy/`、`.zcode/` 等工具目录是否应入库，需确认。
-- [ ] `vendor/castfabric` gitlink 一直 dirty（`m vendor/castfabric`）：要么固定子模块提交，要么移除 gitlink。
-- [ ] `docs/plan/ptp_master_test.py` 未入库（PTP master 测试脚本），决定入库或删除。
-- [ ] `docs/plan/__pycache__/` 应加 `.gitignore`。
-- [ ] **`.handoff/HANDOFF.md` §3/§4 严重过时**：仍写着「P13 真机验收未通过」「P12 容器已重启尚未重新投送验证」等 11-28 的状态，与 §4.1–§4.10 的回执自相矛盾。需整体重写 §3（当前进度）与 §4（任务规划）。
-- [ ] `docs/02-airplay-protocol.md` TLV8 tag 表需同步为 `State=0x06 / Error=0x07`（HANDOFF「未开始」项）。
-- [ ] `README.md` 仍停留在「M1 单虚拟音箱」状态，未覆盖多实例、classic/ap2std/auto 三种 target、`MIAIR_RAOP_ENCRYPT`、DACP、et=1 等能力，需更新。
-- [ ] `docker-compose.ap2std.yml` 与实际部署方式（`docker run --env-file` + 虚拟 IP 别名）不一致，统一为一种。
+- [x] **仓库根目录 30 个误入 git 的调试产物**：`.tmp_*.png`、`.tmp_*.xml`、`dbg.xml`（`git ls-files | grep -E "^(\.tmp_|dbg\.xml)"`），应 `git rm --cached` 并补 `.gitignore`。
+- [x] `.workbuddy/`、`.zcode/` 已加 `.gitignore`（commit `24a0972`）。
+- [ ] `vendor/castfabric` gitlink 一直 dirty（子模块内部 docs/plans 有本地修改；不影响构建与 vendor 校验，暂保留现状）。
+- [x] `docs/plan/ptp_master_test.py` 已入库（PTP master 测试脚本，留存复用）。
+- [x] `docs/plan/__pycache__/`：`.gitignore` 既有 `__pycache__/` 与 `*.pyc` 规则，已覆盖。
+- [x] **`.handoff/HANDOFF.md` §3/§4 已重写**（§3 改为当前状态汇总 + 遗留/阻塞指向 TODO §7；§4 任务规划指向 TODO，§4.1–§4.11 回执保留）：仍写着「P13 真机验收未通过」「P12 容器已重启尚未重新投送验证」等 11-28 的状态，与 §4.1–§4.10 的回执自相矛盾。需整体重写 §3（当前进度）与 §4（任务规划）。
+- [x] `docs/02-airplay-protocol.md` TLV8 tag 表核实已为 `6 State、7 Error`（:419，P12 期间已修正，无需再改）。
+- [x] `README.md` 已重写（一条命令部署 + 能力清单，commit `479232b`）。
+- [x] `docker-compose.ap2std.yml` 已删除（仅 8 行 build 片段且指向未使用的 BuildKit Dockerfile，实际部署统一为 README 一条命令）。
 - [ ] `git push origin main`（HANDOFF 收尾项，尚未执行）。
 
 ## 6. 稳定性 / 运维（真机反复踩到的坑，值得产品化）
