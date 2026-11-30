@@ -33,3 +33,11 @@ Thumbs.db
 .tmp_*/
 .tmp-*
 pnpm-lock.yaml
+
+# 历史调试产物（曾误入库，2026-11-30 清理）
+.tmp_*.png
+.tmp_*.xml
+dbg.xml
+# 工具本地目录
+.workbuddy/
+.zcode/
