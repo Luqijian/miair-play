@@ -42,13 +42,13 @@
 
 ## 2. AirPlay 2（ap2std）— 距离「端到端出声」差最后一步
 
-- [ ] **AP2 端到端出声证据**：协议层全通（HAP 配对 / SETUP / eventPort / RECORD / PTP / ALAC，接收端 `sp-ap2b` shairport-sync 5.6.3 解码正常），但接收端是 `-o alsa -- -d null`，服务器 `/dev/snd` 无声卡，从未真正出声。
-  - 已尝试 `pipe` 后端落盘 PCM：会话建立、解码正常，但 `ap2.pcm` 恒 0B（`audio_pipe.c` 的 `play()` 未被调用）。**候选**：配置 `general { disable_synchronization = "yes"; }`（怀疑接收端等 PTP 时钟锁定）。
-  - 注意：miaird 的 raw-socket PTP master 与同机 nqptp 争抢 319/320（日志「本机 319/320 已被占用，回退 raw socket 模式」），需确认接收端到底锁的是哪个时钟。
-  - 备选：换到有 `/dev/snd` 的机器，或把 PCM 经 RTP 转发到 Windows 播放（`-artp` 类思路）。
-- [ ] **Windows 侧没有可用的标准 AP2 接收端**（已结案的结论，记录以免重走）：UxPlay 是 Legacy Protocol 镜像服务器，只认 `RTSP/1.0`，对 `HTTP/1.1` 的 `/pair-setup` 不回字节，走 `et=3` FairPlay；Shairport4w 是 AirPlay 1（只注册 `_raop._tcp`）；SteeBono/airplayreceiver 的 `/pair-setup` 非标准 HAP。**结论：AP2 验证只能在服务器端 shairport-sync 上做。**
+- [ ] **AP2 端到端出声证据**：协议层全通（HAP 配对 / SETUP / eventPort / RECORD / PTP / ALAC）。**2026-11-30 用户指示删除了 iStoreOS 上的全部 shairport 测试接收端**（容器 sp-ap2b/sp-classic/sp-ap2c、镜像 mikebrady/shairport-sync:5.6.3 与 miair-shairport339、`/tmp/ap2audio`、`/tmp/nqptp-shared`、旧 pcap）——因此 AP2 与 classic 在服务器侧都失去了标准接收端，端到端验证载体只剩 Windows Shairport4w（AirPlay 1）。后续若要验证 AP2，需在某个有声卡的设备上重建 shairport-sync 接收端，或接受「协议层证据 + Windows AirPlay1 真声」作为当前验收线。
+  - 当时卡点备忘：接收端 `pipe` 后端落盘 PCM 恒 0B（`audio_pipe.c` 的 `play()` 未触发），候选 `general { disable_synchronization = "yes"; }`；miaird raw-socket PTP master 与同机 nqptp 争抢 319/320 端口。
+  - Windows 侧没有可用的标准 AP2 接收端（已定案）：UxPlay 是 Legacy Protocol 镜像服务器（只认 RTSP/1.0，走 et=3 FairPlay）；Shairport4w 是 AirPlay 1；SteeBono/airplayreceiver 的 `/pair-setup` 非标准 HAP。
 - [ ] **多成员组 + 预缓冲交互未验证**：单成员跳过组 deadline 门、1.5s 预缓冲都只在单成员下测过；两台以上同时投（P13A+P13C）的起播对齐与同步误差需复测（设计目标见 `group.rs` `MAX_LEAD_US`）。
 - [ ] AP2 腿的 DACP / 进度 / 封面 / 音量四项门禁（HANDOFF §4 任务 4）只在 classic 腿做过真机确认。
+- [ ] 服务器 `/tmp/miair-p12.env` 的 P13A/P13B target 仍指向已删除的 shairport 接收端（`ap2std://192.168.50.2:7000`、`classic://192.168.50.2:5001`）→ 投送必失败。需要用户决定：环境里只剩 Windows Shairport4w（AirPlay1）一个真实接收端，多实例测试要么改 target 全指向它，要么重建接收端。
+- [ ] （记录）删除接收端后 avahi 缓存与发现宽限窗口（`MISS_GRACE_ROUNDS=45`≈6 分钟）会让已删设备在 dashboard 上仍显示 online=true 一段时间，属预期行为。
 - [ ] `ap2_std` feature 仍是可选 feature（默认关），发布构建需确认 `docker-compose.ap2std.yml` 路径与文档一致。
 
 ## 3. AirPlay 1（classic RAOP）— 可用，遗留体验项
