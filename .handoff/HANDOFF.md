@@ -219,6 +219,14 @@ cd /e/Project/miair_play/webui && npm run build
 - **不可再压**：接收端 Shairport4w START_FILL≈2.25s（第三方常量，不碰源码）。
 - **验收**：OpenDevice→首帧 2.06s（前 ≈4.9s）、无组门等待、预缓冲 1513ms 生效；镜像 `15439fb2ef94`。详见 record §6.12 / report §10.12。
 
+## 4.10 「很难建立连接」根因：PCM 捕获 ENOSPC（2026-11-30，提交 `6320557`）
+
+> 用户「延迟还是很大，还很难建立连接」（m07142）。
+
+- **根因**：/tmp tmpfs 1.9G 被 27 个 capture-*.wav（1.8G）+ pcap 吃满 → 新会话捕获 WAV 头写入 ENOSPC → `File::create`+`?` 使整个媒体会话在 WFD READY 后秒死（调试产物故障升级为会话失败）。
+- **修复**（`media.rs`）：①`prune_old_captures(dir, keep=5)` 每次会话启动清理旧捕获；②捕获创建失败不再致命（`Option<File>`，音频照常）。
+- **验收**：OpenDevice→首帧 2.017s；DELL 峰值 120/120 无归零；60s WAV 速率 99.98%；镜像 `7d18fc7db7d7`。运维：zsh glob 无匹配中止整条命令；Shairport4w 端点全 0 但 WAV 在涨 → 重启接收端进程。详见 record §6.13。
+
 ## 5. 关键决策与约束（勿推翻）
 
 ### 用户已批准决策（m00958）
