@@ -34,8 +34,15 @@ const PAGE_TITLES: Record<PageId, string> = {
 };
 
 function useTheme() {
-  const [theme, setTheme] = useState<ThemeChoice>("light");
+  // 持久化到 localStorage：刷新/重开页面保持上次选择（否则每次回到默认 light）。
+  const [theme, setTheme] = useState<ThemeChoice>(() => {
+    const saved = window.localStorage.getItem("miair.theme");
+    return saved === "dark" || saved === "light" || saved === "system"
+      ? saved
+      : "system";
+  });
   useEffect(() => {
+    window.localStorage.setItem("miair.theme", theme);
     const apply = (dark: boolean) =>
       document.documentElement.classList.toggle("dark", dark);
     if (theme === "dark") apply(true);

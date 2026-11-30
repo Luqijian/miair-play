@@ -571,12 +571,7 @@ fn effective_settings(app: &AppState) -> Value {
         .read()
         .map(|g| g.clone())
         .unwrap_or_default();
-    let first = configs.first();
     json!({
-        "speakerName": first.map(|c| c.name.clone()).unwrap_or_default(),
-        "controlPort": first.map(|c| c.port).unwrap_or(0),
-        "address": first.map(|c| c.address.clone()).unwrap_or_default(),
-        "outputTarget": first.and_then(|c| c.ap2_target.clone()).unwrap_or_default(),
         "webPort": std::env::var("MIAIR_WEB_PORT").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(18080),
         "captureEnabled": capture_enabled(),
         "instances": configs.iter().map(|c| json!({
@@ -594,6 +589,10 @@ async fn get_settings(State(app): State<Arc<AppState>>) -> Json<Value> {
 }
 
 /// 保存设置。返回 `restartRequired` 告知前端哪些字段需要重启容器才生效。
+///
+/// 自动发现模式下仅剩 webPort / captureEnabled 两项可写；
+/// speakerName / controlPort / outputTarget 已随 MIAIR_INSTANCES 一起移除
+/// （设备命名与协议在 WebUI 设备页的 devices.json 偏好里维护）。
 async fn put_settings(
     State(app): State<Arc<AppState>>,
     Json(body): Json<Value>,
@@ -602,25 +601,6 @@ async fn put_settings(
     let mut next = json!({});
     let mut restart_required = false;
 
-    let take_string = |key: &str| -> Option<String> {
-        body.get(key)
-            .and_then(|v| v.as_str())
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-    };
-
-    if let Some(name) = take_string("speakerName") {
-        restart_required |= current["speakerName"].as_str() != Some(name.as_str());
-        next["speakerName"] = json!(name);
-    }
-    if let Some(target) = take_string("outputTarget") {
-        restart_required |= current["outputTarget"].as_str() != Some(target.as_str());
-        next["outputTarget"] = json!(target);
-    }
-    if let Some(port) = body.get("controlPort").and_then(|v| v.as_u64()) {
-        restart_required |= current["controlPort"].as_u64() != Some(port);
-        next["controlPort"] = json!(port);
-    }
     if let Some(port) = body.get("webPort").and_then(|v| v.as_u64()) {
         restart_required |= current["webPort"].as_u64() != Some(port);
         next["webPort"] = json!(port);

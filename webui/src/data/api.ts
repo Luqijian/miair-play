@@ -213,10 +213,6 @@ export async function setCapture(enabled: boolean) {
 }
 
 export type SettingsSnapshot = {
-  speakerName: string;
-  controlPort: number;
-  address: string;
-  outputTarget: string;
   webPort: number;
   captureEnabled: boolean;
   instances: { name: string; address: string; port: number; target: string }[];
@@ -230,23 +226,6 @@ export async function loadSettings(): Promise<SettingsSnapshot | null> {
     return (await response.json()) as SettingsSnapshot;
   } catch {
     return null;
-  }
-}
-
-/** 保存设置：即时生效的字段（捕获开关）立刻应用，其余需重启容器。 */
-export async function saveSettings(
-  payload: Partial<Pick<SettingsSnapshot, "speakerName" | "controlPort" | "outputTarget" | "webPort" | "captureEnabled">>
-): Promise<{ ok: boolean; restartRequired?: boolean }> {
-  try {
-    const response = await fetch("/api/settings", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (!response.ok) return { ok: false };
-    return (await response.json()) as { ok: boolean; restartRequired?: boolean };
-  } catch {
-    return { ok: false };
   }
 }
 
