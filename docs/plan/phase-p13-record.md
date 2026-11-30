@@ -190,3 +190,11 @@ SHIELD TV（Android 11，192.168.50.177）安装 `io.github.jqssun.airplay` v0.0
 - **修复**（`miaird/src/miplay/media.rs`）：①新增 `prune_old_captures(dir, keep=5)`——每次媒体会话启动时按 mtime 清理旧捕获，只保留最新 5 个，tmpfs 不可能再被吃满；②捕获文件创建/写头失败**不再致命**——`Option<File>` 置 None 走无捕获路径，音频转发照常。
 - **验证**：148 lib + 7 miplay_media 全过；镜像 `7d18fc7db7d7`；真机投 P13C：OpenDevice→首帧 **2.017s**（无组门等待、预缓冲 1513ms）、DELL 端点峰值 **120/120 采样无归零**（0.33–0.91 连续）、60s WAV 速率 **99.98%**（11,517,952B/60s）。
 - 运维教训：zsh glob 无匹配会中止整条命令（`rm a* b*` 因 `b*` 无匹配而整条未执行），多 glob 清理需分条；Shairport4w waveOut 过期绑定复发判别法不变（WAV 增速 ~100% 但端点全 0 → 重启接收端进程即恢复）。
+
+### 6.14 WebUI 失效三根因 + 自动发现傻瓜化部署（2026-11-30，提交 `0f1cee6`/`479232b`/`a9a8c23`/`9e6eb4d`）
+
+- **WebUI 三根因（`0f1cee6`）**：①dist 陈旧（.gitignore+手工 scp+`emptyOutDir:false`）→ 重建同步；②发现层 0 结果（7 个 socket 绑 0.0.0.0:5353 + REUSEPORT 竞争）→ rx 绑虚拟 IP、浏览 socket 绑临时端口；③目标在线判定过严（A 记录==应答源；`ap2std://` 前缀未剥）→ 私网 A 候选 + 前缀剥除。
+- **自动发现傻瓜化（`479232b`）**：`MIAIR_INSTANCES` 删除；`instance.rs::ensure_virtual_alias` 实例自挂虚拟 IP 别名（需 `--cap-add NET_ADMIN`）；Dockerfile 补 iproute2（USTC 镜像）；README 重写为一条命令部署。
+- **nowPlaying 残留（`a9a8c23`）**：媒体腿结束即 `set_session(false)`（此前只靠控制腿退出，pad 停止投送不清状态，sessions=13 残留）。
+- **设置页清理 + 主题持久化（`9e6eb4d`）**：删名称/端口/目标三项；主题 localStorage 持久化；`PUT /api/settings` 只留 webPort/captureEnabled。
+- 验证：148 单测 + 全集成过；真机投 LQJ-WORKSTATION 峰值 0.58–0.69；停止投送 ~12s 后 0/0/暂无投送。

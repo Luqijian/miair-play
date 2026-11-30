@@ -227,6 +227,16 @@ cd /e/Project/miair_play/webui && npm run build
 - **修复**（`media.rs`）：①`prune_old_captures(dir, keep=5)` 每次会话启动清理旧捕获；②捕获创建失败不再致命（`Option<File>`，音频照常）。
 - **验收**：OpenDevice→首帧 2.017s；DELL 峰值 120/120 无归零；60s WAV 速率 99.98%；镜像 `7d18fc7db7d7`。运维：zsh glob 无匹配中止整条命令；Shairport4w 端点全 0 但 WAV 在涨 → 重启接收端进程。详见 record §6.13。
 
+## 4.11 WebUI 失效三根因 + 自动发现傻瓜化部署（2026-11-30，提交 `0f1cee6`/`479232b`/`a9a8c23`/`9e6eb4d`）
+
+> 用户「原来能用的webui怎么又不能用的」（m07227）→「不要通过环境变量指定设备，所有设备都要自动发现，程序部署尽可能傻瓜化」（m07527）→「pad端停止投送后，webui仍继续显示」（m07712）。
+
+- **WebUI 三根因（`0f1cee6`）**：①服务器 `webui/dist` 停在 11-18 旧版（dist 被 .gitignore 靠手工 scp；`emptyOutDir:false` 堆积陈旧 hash）→ 本地重建清旧同步；②发现层 0 结果——lyra 每实例 mDNS rx + 浏览 + 事件监听共 7 个 socket 绑 `0.0.0.0:5353` + SO_REUSEPORT，Linux 每数据报只投组内一个 → 改：rx 绑自身虚拟 IP:5353（`lyra/server.rs`）、浏览 socket 绑临时端口（`airplay_names.rs`，RFC 6762 §6.7）；③目标在线判定过严——A 记录==应答源 改为全部私网 A 记录入候选 + 池地址让位；`ap2std://`/`auto://` 前缀剥除（`web/mod.rs`）。
+- **自动发现傻瓜化（`479232b`）**：`MIAIR_INSTANCES` 环境变量删除，自动发现桥接为唯一默认；`instance.rs` 新增 `ensure_virtual_alias`（实例自挂虚拟 IP 别名 `ip addr add addr/32`，幂等，需 `--cap-add NET_ADMIN`）；`Dockerfile.p1` 补 iproute2（slim 无 `ip`；apt 走 USTC 镜像，官方源不可达）；README 重写为一条命令部署。
+- **nowPlaying 残留（`a9a8c23`）**：会话释放信号只在控制腿（TCP 长连接）退出时发，pad 停止投送不断控制腿 → nowPlaying/outputAlive 永停上一首（sessions=13 残留）。修复：`tcp.rs` WFD 媒体腿（`run_wfd`）结束后立即 `set_session(false)`，与 OpenDevice 配对。真机：投送中 playing=true/sessions=1 → 切回本机 ~12s 后 0/0/暂无投送。
+- **设置页清理 + 主题持久化（`9e6eb4d`）**：删「基本」卡（名称/端口/目标在自动模式下无意义或危险）；主题写 `localStorage`，刷新不再回退浅色；后端 `PUT /api/settings` 只留 webPort/captureEnabled。
+- 部署验证：148 单测全过；avahi/发现恢复；真机投 LQJ-WORKSTATION 端点峰值 0.58–0.69。
+
 ## 5. 关键决策与约束（勿推翻）
 
 ### 用户已批准决策（m00958）
