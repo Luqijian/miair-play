@@ -558,7 +558,14 @@ impl LegacyReceiverSession {
                 .filter(|v| !v.is_empty())
             {
                 use base64::Engine as _;
-                match base64::engine::general_purpose::STANDARD.decode(art_b64) {
+                // 真机实测：MiPlay 的 mArt 是**按行折行**的 Base64（每 76 字符
+                // 插一个 `\n`），标准解码器会报 `Invalid symbol 10, offset 76`。
+                // 必须先剥掉所有空白再解码，否则封面永远解码失败。
+                let cleaned: String = art_b64
+                    .chars()
+                    .filter(|c| !c.is_ascii_whitespace())
+                    .collect();
+                match base64::engine::general_purpose::STANDARD.decode(cleaned) {
                     Ok(bytes) => crate::artwork::submit_bytes(bytes),
                     Err(e) => log::debug!("mArt base64 解码失败: {e}"),
                 }

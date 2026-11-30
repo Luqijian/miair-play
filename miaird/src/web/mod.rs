@@ -318,6 +318,9 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
     let sessions = app.bus.sessions();
     let since = app.bus.media_since();
     let elapsed = since.map(|s| s.elapsed().as_secs()).unwrap_or(0);
+    // P13 修复（时间线闪断）：聚合前先处理会话宽限——手机 MiPlay 偶发
+    // TEARDOWN→秒级重连，宽限期内保留元数据，避免时间线「消失又出现」。
+    crate::web::state::expire_stale_media();
     let media = app
         .media_info
         .lock()
@@ -327,7 +330,15 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
     // 有真实元数据就用真实值；单字段缺失按字段回落，绝不沿用上一首的残留。
     let (track, artist, album, duration_text, elapsed_secs, progress) = match &media {
         Some(m) if m.is_meaningful() => {
-            let live = m.updated.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+            // 会话闪断宽限期内（手机暂时断开、随时可能重连）不再叠加本地
+            // 流逝时间：此时接收端已把预缓冲放完，真实播放位置就是手机最后
+            // 一次 SetMediaInfo 上报的位置。若继续叠加，进度会在 31s 重连
+            // 窗口里一路超前、重连后又被手机上报值拽回去，看起来像「跳变」。
+            let live = if sessions > 0 {
+                m.updated.map(|t| t.elapsed().as_secs()).unwrap_or(0)
+            } else {
+                0
+            };
             let mut pos = m.position_secs.saturating_add(live);
             if m.duration_secs > 0 {
                 pos = pos.min(m.duration_secs);
@@ -376,8 +387,10 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
         "duration": duration_text,
         "progress": progress,
         // P13 修复：元数据进度来自手机，即便无声也会走到 1.0。
-        // playing 以"控制会话 + 真实输出任务"双条件为准，避免"已播完"假象。
-        "playing": sessions > 0 && app.bus.outputs_alive() > 0,
+        // playing 以"控制会话 + 真实输出任务"双条件为准，避免"已播完"假象；
+        // 会话闪断宽限期内保持 true，避免时间线/播放态闪烁。
+        "playing": (sessions > 0 && app.bus.outputs_alive() > 0)
+            || crate::web::state::media_grace_active(),
         "outputAlive": app.bus.outputs_alive(),
         // 未实测码率，恒量 1411kbps 是假数据 → 置 null（前端显示 "—"）
         "bitrateKbps": Value::Null,

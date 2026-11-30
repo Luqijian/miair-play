@@ -10,11 +10,20 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use super::events::EventBus;
+
+/// 会话闪断后元数据的保留时长。
+///
+/// 真机实测（2026-11-30 手机 f812332b → LQJ-WORKSTATION）：手机侧断流后
+/// `MiPlay WFD 会话结束` → 约 31s 才重新 `OpenDevice` 恢复投送。若宽限期
+/// 短于这个间隔，WebUI 时间线会在重连前先被清成「暂无投送」、重连后再
+/// 跳回来，正是用户反馈的「时间线消失又出现」。取 45s 覆盖实测 31s 并
+/// 留 14s 余量；真正的长时间停止投送仍会在 45s 后归零。
+pub(crate) const MEDIA_GRACE: Duration = Duration::from_secs(45);
 
 #[derive(Clone, Debug)]
 pub struct InstanceConfig {
@@ -54,6 +63,11 @@ pub struct AppState {
     pub started_at: Instant,
     pub(crate) bus: EventBus,
     pub(crate) media_info: Mutex<Option<MediaInfo>>,
+    /// P13 修复（手机 MiPlay 会话闪断）：会话结束后元数据的宽限截止时刻。
+    /// 手机偶发 TEARDOWN→数秒级到数十秒级重连（真机观测最长 31s），若会话
+    /// 一结束就立刻清空元数据，WebUI 时间线会「消失又出现」。改为延迟
+    /// [`MEDIA_GRACE`] 再清：宽限期内重连则元数据无缝保留。
+    pub(crate) media_grace: Mutex<Option<Instant>>,
 }
 
 static STATE: OnceLock<Arc<AppState>> = OnceLock::new();
@@ -69,6 +83,7 @@ pub fn init(configs: Vec<InstanceConfig>, web_dir: PathBuf) -> Arc<AppState> {
         started_at: Instant::now(),
         bus: EventBus::new(),
         media_info: Mutex::new(None),
+        media_grace: Mutex::new(None),
     });
     let _ = STATE.set(app.clone());
     app
@@ -94,6 +109,10 @@ pub fn set_session(active: bool) {
     if let Some(app) = state() {
         if active {
             app.bus.session_up();
+            // 重连即取消宽限（元数据继续沿用）。
+            if let Ok(mut guard) = app.media_grace.lock() {
+                *guard = None;
+            }
         } else {
             app.bus.session_down();
             // P13 兜底：控制会话归零时强制清零输出存活信号。
@@ -102,13 +121,48 @@ pub fn set_session(active: bool) {
             if app.bus.sessions() == 0 {
                 app.bus.reset_outputs();
             }
-            // 会话结束即丢弃元数据与封面，避免下一会话沿用上一首的残留
+            // P13 修复（时间线闪断）：不立刻丢弃元数据，进入宽限期。
+            // 手机偶发 TEARDOWN→数十秒级重连，立刻清空会让 WebUI 时间线
+            // 「消失又出现」；宽限期内重连则无缝保留，真停止则到期清除。
+            if app.bus.sessions() == 0 {
+                if let Ok(mut guard) = app.media_grace.lock() {
+                    if guard.is_none() {
+                        *guard = Some(Instant::now() + MEDIA_GRACE);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 宽限期到期后真正清空元数据（dashboard 聚合前调用）。
+pub fn expire_stale_media() {
+    if let Some(app) = state() {
+        let due = app
+            .media_grace
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|t| Instant::now() >= t)
+            .unwrap_or(false);
+        if due && app.bus.sessions() == 0 {
             if let Ok(mut guard) = app.media_info.lock() {
                 *guard = None;
             }
             crate::artwork::clear();
+            if let Ok(mut guard) = app.media_grace.lock() {
+                *guard = None;
+            }
         }
     }
+}
+
+/// 元数据是否处于会话闪断宽限期内（dashboard 的 playing 用它避免闪烁）。
+pub fn media_grace_active() -> bool {
+    state()
+        .and_then(|app| app.media_grace.lock().ok().and_then(|g| *g))
+        .map(|t| Instant::now() < t)
+        .unwrap_or(false)
 }
 
 /// 输出任务健康信号（P13 修复）：与入站控制通道 `set_session` 严格区分。
@@ -162,6 +216,10 @@ pub fn set_media_info(info: MediaInfo) {
     if let Some(app) = state() {
         if let Ok(mut guard) = app.media_info.lock() {
             *guard = Some(info);
+        }
+        // 新元数据到达即取消宽限。
+        if let Ok(mut guard) = app.media_grace.lock() {
+            *guard = None;
         }
         emit("info", "歌曲元数据已更新", &detail);
     }
