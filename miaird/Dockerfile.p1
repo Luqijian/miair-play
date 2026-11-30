@@ -61,6 +61,13 @@ COPY --chmod=0755 vendor-bin/raop_play /usr/local/bin/raop_play
 # raop_play 运行期 dlopen OpenSSL（libraop 的 RSA/AES 走 libcrypto），
 # 缺库时会在 raopcl_create 直接段错误。bookworm 的 .so.3 与旧镜像一致。
 COPY vendor-bin/libcrypto.so.3 vendor-bin/libssl.so.3 /usr/lib/x86_64-linux-gnu/
+# iproute2：自动桥接模式要在宿主网卡上挂虚拟音箱 IP 别名（instance.rs 调 `ip addr`），
+# slim 基础镜像没有 ip 命令。仅这一处例外跑 apt（iproute2 连依赖约 +3MB）。
+# 官方 deb.debian.org 在部分网络不可达，这里改用 USTC 镜像源（仅影响本层）。
+RUN sed -i -e "s/deb.debian.org/mirrors.ustc.edu.cn/g" /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends iproute2 \
+    && rm -rf /var/lib/apt/lists/*
 RUN mkdir -p /data /usr/local/share/miair \
     && ffmpeg -hide_banner -version | head -1
 COPY --from=builder /build/target/release/miaird /usr/local/bin/miaird

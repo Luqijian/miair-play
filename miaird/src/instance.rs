@@ -233,6 +233,17 @@ impl Manager {
         );
         let identity = Arc::new(identity_struct);
 
+        // 傻瓜化部署（用户要求 m07527：部署零手工步骤）：虚拟 IP 别名由程序
+        // 在启动实例前自动挂到默认出口网卡上（此前要求手工 `ip addr add
+        // .../24 dev br-lan label br-lan:v1x`，漏掉就 "Cannot assign
+        // requested address" 起不来）。需要 NET_ADMIN capability。
+        if let Err(e) = ensure_virtual_alias(&config.address) {
+            log::warn!(
+                "虚拟 IP {} 别名挂载失败（将继续尝试绑定，宿主可能已手工配置）: {e}",
+                config.address
+            );
+        }
+
         // P10：实例级取消上下文（TaskRegistry + joins）随实例一起创建。
         let mut ctx = InstanceCtx::new(config.clone());
 
@@ -389,6 +400,48 @@ fn host_of(spec: &str) -> String {
         .rsplit_once(':')
         .map(|(h, _)| h.to_string())
         .unwrap_or_else(|| stripped.to_string())
+}
+
+/// 在默认路由网卡上挂 `addr/32` 别名（幂等：已存在则跳过）。
+///
+/// 自动桥接模式的部署前提：容器需 `--cap-add NET_ADMIN`（host 网络下才能
+/// 操作宿主网卡）。失败只告警不阻断——宿主可能已手工配置好别名。
+fn ensure_virtual_alias(addr: &str) -> Result<(), String> {
+    // 已存在则跳过（`ip addr show dev <if> <addr>` 返回 0 即已挂载）
+    let dev = default_iface()?;
+    let check = std::process::Command::new("ip")
+        .args(["addr", "show", "dev", &dev])
+        .output()
+        .map_err(|e| format!("执行 ip 命令失败: {e}"))?;
+    if check.status.success() && String::from_utf8_lossy(&check.stdout).contains(addr) {
+        return Ok(());
+    }
+    let out = std::process::Command::new("ip")
+        .args(["addr", "add", &format!("{addr}/32"), "dev", &dev])
+        .output()
+        .map_err(|e| format!("执行 ip 命令失败: {e}"))?;
+    if out.status.success() {
+        log::info!("虚拟 IP 别名已自动挂载: {addr}/32 dev {dev}");
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// 读默认路由的出口网卡（`ip route show default` 首行 `dev <name>`）。
+fn default_iface() -> Result<String, String> {
+    let out = std::process::Command::new("ip")
+        .args(["route", "show", "default"])
+        .output()
+        .map_err(|e| format!("执行 ip 命令失败: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let dev = text
+        .split_whitespace()
+        .zip(text.split_whitespace().skip(1))
+        .find(|(k, _)| *k == "dev")
+        .map(|(_, v)| v.to_string())
+        .ok_or_else(|| format!("无法从默认路由解析网卡: {text}"))?;
+    Ok(dev)
 }
 
 #[cfg(test)]

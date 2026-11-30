@@ -35,7 +35,7 @@
 
 ```
 miaird/                      ★ Rust 0.3.0（当前主线）
-  src/main.rs                手写 CLI 多实例装配（MIAIR_INSTANCES）
+  src/main.rs                手写 CLI 多实例装配（--instance；MIAIR_INSTANCES 已移除，自动发现为默认）
   src/miplay/                小米侧：tcp(8899)/rtsp/control/wfd/media/safety/protocol
   src/audio/                 发送端：mod.rs 分发、classic.rs(RAOP 子进程+原生)、ap2.rs(旧私有 AP2)、
                              raop.rs(原生 classic RAOP，P11)、ap2_std/(标准 AP2，P12)
@@ -299,7 +299,7 @@ cd /e/Project/miair_play/webui && npm run build
 | tool | adb | `adb devices` | 手机 `b9106c1`，命令带 `-s` | 是 |
 | runtime | Python 3.10 | `"C:/Users/luqijian/AppData/Local/Programs/Python/Python310/python.exe" --version` | 仅 pytest/plistlib 基准 | - |
 | tool | ffmpeg | `ffmpeg -version` | 本地 WAV 验证；镜像用 vendor-bin 静态版 | - |
-| env-var | `MIAIR_INSTANCES` | `test -n "${MIAIR_INSTANCES:-}"` | 第三段=目标，只记名称 | - |
+| env-var | ~~`MIAIR_INSTANCES`~~ | 已移除（2026-11-30） | 自动发现桥接为唯一默认；多实例由 mDNS 发现 + `devices.json` 偏好驱动，虚拟 IP 别名实例自挂 | - |
 | env-var | `MIAIR_AP2_STD_NATIVE` / `MIAIR_CLASSIC_NATIVE` | `test -n "${MIAIR_AP2_STD_NATIVE:-}"` | 只记名称，值=1 启用原生发送端 | - |
 
 交出方已验证版本：rustc 1.100.0 / cargo 1.100.0 / node 26.13.1 / Python 3.10.6 / Docker 29.9.3（PC）、27.3.1（服务器）；本地 `cargo test --offline` 11 套 **110 passed**（feature 关）、`--features ap2_std` 11 套 **160 passed**。

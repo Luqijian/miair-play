@@ -47,7 +47,7 @@
   - Windows 侧没有可用的标准 AP2 接收端（已定案）：UxPlay 是 Legacy Protocol 镜像服务器（只认 RTSP/1.0，走 et=3 FairPlay）；Shairport4w 是 AirPlay 1；SteeBono/airplayreceiver 的 `/pair-setup` 非标准 HAP。
 - [ ] **多成员组 + 预缓冲交互未验证**：单成员跳过组 deadline 门、1.5s 预缓冲都只在单成员下测过；两台以上同时投（P13A+P13C）的起播对齐与同步误差需复测（设计目标见 `group.rs` `MAX_LEAD_US`）。
 - [ ] AP2 腿的 DACP / 进度 / 封面 / 音量四项门禁（HANDOFF §4 任务 4）只在 classic 腿做过真机确认。
-- [ ] 服务器 `/tmp/miair-p12.env` 的 P13A/P13B target 仍指向已删除的 shairport 接收端（`ap2std://192.168.50.2:7000`、`classic://192.168.50.2:5001`）→ 投送必失败。需要用户决定：环境里只剩 Windows Shairport4w（AirPlay1）一个真实接收端，多实例测试要么改 target 全指向它，要么重建接收端。
+- [x] ~~服务器 `/tmp/miair-p12.env` 的 P13A/P13B target 仍指向已删除的 shairport 接收端~~（2026-11-30 自动发现改造后 `MIAIR_INSTANCES` 已移除，实例列表完全由 mDNS 发现驱动，陈旧 target 不再存在）。
 - [ ] （记录）删除接收端后 avahi 缓存与发现宽限窗口（`MISS_GRACE_ROUNDS=45`≈6 分钟）会让已删设备在 dashboard 上仍显示 online=true 一段时间，属预期行为。
 - [ ] `ap2_std` feature 仍是可选 feature（默认关），发布构建需确认 `docker-compose.ap2std.yml` 路径与文档一致。
 

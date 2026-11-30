@@ -1,8 +1,7 @@
 //! MiAirPlay 桥接守护进程入口（P5 + 自动桥接）。
 //!
 //! 两种运行模式：
-//! - **静态模式**：CLI `--instance NAME@ADDRESS[@TARGET]`（可重复）或环境变量
-//!   `MIAIR_INSTANCES`；显式指定即完全按配置装配。
+//! - **静态模式**：CLI `--instance NAME@ADDRESS[@TARGET]`（可重复）。
 //! - **自动模式**（默认）：桥接列表 = 本轮 mDNS 发现结果的镜像——
 //!   每台发现的 AirPlay 设备一个虚拟音箱实例，名字透传发现的设备名；
 //!   用户只能在 WebUI 改启用/协议版本/重命名（偏好存 `/data/devices.json`），
@@ -92,9 +91,9 @@ fn parse_args() -> Result<Options, String> {
                     "用法: miaird [选项]\n  --instance NAME@IP[@AP2_TARGET]  静态多实例（可重复）\n  \
                      --name/--address/--port/--ap2-target         单实例\n  \
                      --web-port/--web-dir/--log-level             WebUI\n\
-                     环境变量: MIAIR_INSTANCES（分号分隔，静态模式）, MIAIR_NAME, MIAIR_ADDRESS, \
+                     环境变量: MIAIR_NAME, MIAIR_ADDRESS, \
                      MIAIR_AP2_TARGET, MIAIR_WEB_PORT, MIAIR_IP_BASE, MIAIR_IP_COUNT, RUST_LOG\n\
-                     默认（未给 --instance/MIAIR_INSTANCES）为自动模式：按局域网发现 + \
+                     默认（未给 --instance/MIAIR_NAME）为自动模式：按局域网发现 + \
                      /data/devices.json 的设备偏好自动桥接"
                 );
                 std::process::exit(0);
@@ -105,15 +104,6 @@ fn parse_args() -> Result<Options, String> {
     }
 
     let mut static_instances = cli_instances;
-    if static_instances.is_empty() {
-        if let Some(specs) = env("MIAIR_INSTANCES") {
-            for spec in specs.split(';').filter(|s| !s.trim().is_empty()) {
-                let instance = parse_instance_spec(spec.trim(), port)
-                    .ok_or_else(|| format!("MIAIR_INSTANCES 项格式错误: {spec}"))?;
-                static_instances.push(instance);
-            }
-        }
-    }
     if static_instances.is_empty() {
         // 兼容 P1/P2 单实例 env：仅在显式给出名称/地址时启用，避免 settings.json
         // 里的遗留 outputTarget 把自动模式拉回静态模式（自动模式替代该回退）。

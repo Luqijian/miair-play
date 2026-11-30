@@ -31,7 +31,7 @@
 | 迟到成员复用首候选 | P13B 加入后 `commits_by_key[(initial,0)]` 复用：同 `value_us`/`ordinal 1`/同一 `deadline` |
 | 40B 校时服务 | 每成员独立端口随会话启动（`.253:46203`、`.252:46626`、`.251:46626`），`wfd_timer_server_port` 解析正常 |
 | 组广播 Pause/Resume | `P13 组控制广播: PAUSE → 成员 P13A/P13B/P13C（组 192.168.50.131，代次 1）`；MEDIA_PLAY → `RESUME ×N（代次 2→35）`；`/api/group` generation 同步递增 |
-| 多实例扇出（部署面） | 单容器 3 实例（P13A@.253/P13B@.252/P13C@.251）互不干扰：各自 Lyra/TCP/校时端口/组注册独立；`MIAIR_INSTANCES` 分号分隔 |
+| 多实例扇出（部署面） | 单容器多实例互不干扰：各自 Lyra/TCP/校时端口/组注册独立；~~`MIAIR_INSTANCES` 分号分隔~~（已移除，2026-11-30 起全自动发现桥接，虚拟 IP 别名由实例自挂 `ip addr add …/32`） |
 | 63 台上限 | `spawn_instance` 总数检查，超限报「实例数已达上限 63（协议 §8.1 MaximumParticipantCount）」 |
 | 主成员 AP2 输出 | sp-ap2b `player.c:1595 audio block` 持续递增（44.1kHz 满速）、暂停→FLUSH→恢复→继续出声、元数据/封面正常 |
 
