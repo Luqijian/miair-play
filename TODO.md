@@ -34,7 +34,7 @@
 
 - [x] **提交上述 WebUI/发现修复**（`0f1cee6`），并补文档回执：`HANDOFF.md` §4.11 + `phase-p13-record.md` §6.14（2026-11-30 完成，另含 `479232b` 自动发现部署 / `a9a8c23` nowPlaying 残留 / `9e6eb4d` 设置页清理+主题持久化）。
 - [ ] **侧边栏高亮疑似不同步**：headless 驱动点击「设备」后页面已切到设备页，但侧边栏高亮仍停在上一项「设置」（见 `.tmp/ui_设备.png`）。可能是真机不会出现的焦点残留，需人工点一遍确认。
-- [ ] **把 `webui/dist` 纳入构建链路**：根因①会复发。方案二选一：(a) Dockerfile 多阶段里 `npm ci && npm run build`（服务器内存 3.95GB，需评估）；(b) `webui/dist` 入库并加 CI 校验「源码比 dist 新则失败」。同时把 `vite.config.ts` 的 `emptyOutDir` 改回 `true`。
+- [x] **把 `webui/dist` 纳入构建链路**（commit `ed1d926`）：采用方案 (b)——`webui/dist` 入库随仓库分发（`.gitignore` 移除该规则），新增 `npm run check:dist`（`webui/scripts/check-dist.mjs`，源码比 dist 新则 exit 1，可挂发布前校验）；`vite.config.ts` `emptyOutDir` 恢复 `true`（本沙箱实测可清空，陈旧 hash 自动清理）。服务器构建目录已同步，dist sha256 与本地一致。
 - [ ] **发现结果回归验证**：修复③后需用手机 + 平板各投一次，确认 picker 列表正常、无重复条目（放宽 A 记录后「一台音箱裂成多条」的风险由候选去重 + 探测择优兜底，但未做多样设备环境验证）。
 - [ ] **WebUI 无 URL 路由**：页面状态只在 `useState`（`webui/src/App.tsx:55`），无法深链接/刷新保持页面，也无法被 headless 截图直接验证。建议加 hash 路由。
 - [ ] 未知 `/api/*` 一律回落 `index.html`（`web/mod.rs` `.fallback(get(index))`）：错误路径应返回 404 JSON，否则前端拼错 API 时表现为「静默失效」。
