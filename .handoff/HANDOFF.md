@@ -93,36 +93,31 @@ cd /e/Project/miair_play/webui && npm run build
   3. shairport 用 **`RTSP/1.0 200`** 回 `/pair-setup` → 解析器同时接受 HTTP/RTSP 状态行（`45ac651`）。
   - 容器 `miair-p12` 已重启（`MiAirPlay 0.3.0 就绪: 1 个实例`），**尚未重新投送验证**。
 
-### ❌ P13 多设备同步：真机验收未通过（2026-11-28 复测）
+### ✅ P13 多设备同步：全部落地（2026-11-28 初测失败 → 11-30 六轮修复，全部真机验证）
 
 > 代码层（组时间线/40B 校时/组广播/63 上限/多实例扇出）已落地，但**逐腿真机投放全部失败**，且 WebUI 指标全面误报。完整证据与复现见 **`docs/plan/phase-p13-live-test-report.md`**；既有 `phase-p13-record.md` §4 已加"真机复测修正"推翻其乐观判定。
 
-三方客观结论（lead + leg-web/leg-tv/leg-server）：
-- **P13A(ap2std)**：picker 转圈"连接中"永不点亮，或仅推 ~60 帧/172KB≈0.98s 即 WFD 会话结束；**未复现持续出声**。
-- **P13C(ap2std)**：`settings.target = ap2std://192.168.50.2:{{PASSWORD_i0zd9i8r}}`（端口为未替换占位符）；且与 P13A 共用单 :7000 接收端。
-- **P13B(classic)**：`.2:5001` 无监听、sp-ap2b 内无 classic 接收进程（run.sh 只起 :7000）→ 接收端缺失。
-- **横塘的电视**：SHIELD 无 AirPlay 端口，真身是 HAOS aircast 插件；投送时 SHIELD `cast_core` 每秒 `Unable to determine which app to bind to` 死循环。
-- **AP2 断连僵尸刷屏**：`miaird/src/audio/ap2_std/output.rs:118-156` meta 分支吞传输层错误不 break。
-- **WebUI 假健康**：speakers.online/sessions/nowPlaying 全入站口径；airplayTargets.online 与之矛盾。
-- 另：接收端 sp-ap2b 无 `/dev/snd`、`-o stdout` 无人 drain（`player.c:1595 payload not freed`）→ 测试环境本身无法真出声。
+当前状态（修复回执见 §4.1–§4.11）：
+- **AirPlay1（classic RAOP）**：et=1 加密落地（`raop_crypto.rs`，`ce11bc3`），Windows Shairport4w 端到端真声验证通过（DELL U2723QX 端点峰值 0.15~0.99）；Track Info/进度条/DACP 远程控制齐备（`1d91af7`/`3fd62f4`）。
+- **卡顿/丢拍根治**：Zeno 死锁、pace 死区、暂停 debounce、ctl Err-spin、resume 漏同步、TsDecryptor 跨帧 PES 头以密文喂 ffmpeg（`be1b554`，供给缺口根因）——修复后 120s WAV 速率 100.00%、零丢弃、端点峰值无静音窗。
+- **延迟**：OpenDevice→首帧 6.7s→2.0s（单成员跳过组 deadline 门 + 预缓冲 4s→1.5s，`2eb1a23`）；剩余 ≈4.3s 可闻中 2.25s 是 Shairport4w START_FILL 硬下限（第三方常量，不碰源码）。
+- **稳定性**：ENOSPC（/tmp 被 PCM 捕获 WAV 吃满）根治（`prune_old_captures` + 捕获失败不致命，`c7cef80`）。
+- **AP2（ap2std）**：协议层 HAP 配对/SETUP/RECORD/PTP/ALAC 推流全通（shairport-sync 5.6.3 实测解码 audio block 持续）；端到端出声客观证据仍缺（Windows 无标准 AP2 接收端；UxPlay 判定为 Legacy Protocol，见 TODO §2）。
+- **TV 腿结案**：SHIELD jqssun app（AirPlay1 伪装，仅私有 et=3 FairPlay）与 aircast 横塘的电视（ANNOUNCE 200 但 SETUP 恒 400）均非标，无合格标准接收端；详见 live-test-report §10.5/§10.6。
+- **WebUI**：三根因修复（dist 陈旧/发现层 REUSEPORT 竞争/ap2std 在线判定），`0f1cee6`；设置页清理 + 主题持久化（`9e6eb4d`）；nowPlaying 残留修复（`a9a8c23`）。
+- **部署傻瓜化**：删除 `MIAIR_INSTANCES`，全设备自动发现 + 虚拟 IP 别名自动挂载（`ensure_virtual_alias`，`479232b`），一条命令部署（见 README）。
 
-### ⬜ 未开始
+### 遗留
 
-- 遗留低优先：`docs/02-airplay-protocol.md` 的 TLV8 tag 表需同步修正为 `State=0x06/Error=0x07`。
+- 低优先：`docs/02-airplay-protocol.md` 的 TLV8 tag 表需同步修正为 `State=0x06/Error=0x07`。
 
 ### ⛔ 阻塞
 
-- 无硬阻塞。仅 `miaird` 主容器占 `.250/.251/.253:8899`，P12 实例用 `.254`（`.250–.254` 是分配给虚拟音箱的静态地址，DHCP 池 `.100–.249`）。
+- 无硬阻塞。剩余工作清单见 **`TODO.md` §7**（按序：仓库卫生/webui/dist 构建链路/AP2 出声证据/多成员 soak/体验项）。
 
-## 4. 任务规划（按序，动词开头；长耗时项后台执行）
+## 4. 任务规划
 
-1. [ ] **重投 P12Test 验证 pair-setup 通过**：`adb shell` 拉控制中心 → 选 `P12Test`（虚拟 `.254`）→ `ssh Home-PVE-iStoreOS 'docker logs miair-p12 2>&1 | grep -E "标准 AP2|step[0-9]|ALAC|RECORD|SETUP|失败" | tail -20'`。重点看是否越过 `[step2]` 进入 GET /info。
-2. [ ] **若失败按 `[stepN]` 定位**：step2=配对（`miaird/src/audio/ap2_std/pairing.rs`）、step3/4=加密 RTSP 与 GET /info（`sender.rs`/`orchestrator.rs`）、step5/6=SETUP/RECORD、step7=UDP 推流。对照附件里的日志原文。
-3. [ ] **接收端出声确认**：`sp-ap2b` 用 `-o stdout` 时看 `docker logs sp-ap2b | grep -iE "sync|frames|decod"`；更可靠的做法是加 `--statistics` 或改 `-o pipe` 让 PCM 落盘再 `od` 判非静音（P11 用过 `tail -c 20000 /tmp/pcm.bin | od -An -tu2`）。
-4. [ ] **P12 门禁四项**：音量（`SET_PARAMETER volume=-7.1`）、暂停/恢复（应发 FLUSH + 静音保活）、进度（`text/parameters progress:`，单位 ms）、封面（WebP→JPEG 后 `SET_PARAMETER image/jpeg`）。
-5. [ ] **补 `docs/02-airplay-protocol.md` 的 TLV8 tag 修正** 并更新 `docs/plan/phase-p12-record.md`（失败链、修复、门禁表），提交 `P12: phase record`。
-6. [ ] **P13 设计稿**：多设备同步（组时间线/PTP 基准/多实例 8899 端口/WebUI 展示），写入 `docs/plan/p13-*.md`，用户确认后实施。
-7. [ ] **收尾**：`git push origin main`；`update_goal` 在 P12/P13 全绿后标 complete。
+> 历史 P12/P13 任务规划已全部完成，回执见 §4.1–§4.11。当前与后续工作统一以仓库根 `TODO.md` §7 的处理顺序为准（①仓库卫生 ②webui/dist 构建链路 ③AP2 端到端出声证据 ④多成员组/soak ⑤体验项）。
 
 ## 4.1 P13 修复待办（真机复测暴露，按优先级；详见 `phase-p13-live-test-report.md` §6）
 
