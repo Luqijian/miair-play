@@ -663,20 +663,27 @@ impl FfmpegDecoder {
                         // P13 多设备同步：首个音频块按组时间线截止时刻释放，
                         // 同组所有虚拟音箱因此从同一时刻开始播放。
                         if let Some(member) = group_gate.take() {
-                            let waited = crate::miplay::group::wait_for_deadline(
-                                &member,
-                                std::time::Duration::from_millis(200),
-                                std::time::Duration::from_millis(3_000),
-                            )
-                            .await;
-                            if let Some(waited) = waited {
-                                if waited > 0 {
-                                    log::info!(
-                                        "P13 组调度等待 {} ms 后开播（组 {} / 成员 {}）",
-                                        waited / 1000,
-                                        member.key,
-                                        member.member
-                                    );
+                            // 单成员会话跳过组 deadline 门：TIME_OFFSET 的
+                            // initial lead 会被 clamp 到 MAX_LEAD_US(3s)——那是
+                            // 为多设备首帧对齐设计的；对齐对象不存在时它就是
+                            // 纯起播延迟（真机单成员每次都等满 ~3.3s，用户
+                            // 「延迟大」诉求的第二杠杆）。多成员组保持原逻辑。
+                            if crate::miplay::group::member_count(&member.key) > 1 {
+                                let waited = crate::miplay::group::wait_for_deadline(
+                                    &member,
+                                    std::time::Duration::from_millis(200),
+                                    std::time::Duration::from_millis(3_000),
+                                )
+                                .await;
+                                if let Some(waited) = waited {
+                                    if waited > 0 {
+                                        log::info!(
+                                            "P13 组调度等待 {} ms 后开播（组 {} / 成员 {}）",
+                                            waited / 1000,
+                                            member.key,
+                                            member.member
+                                        );
+                                    }
                                 }
                             }
                             if let Some(skew) =

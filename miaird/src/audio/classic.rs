@@ -327,11 +327,12 @@ async fn run_native_classic(
     // 等「第一块到达」才开始（见主循环 chunk 分支），会话启动时就填只会
     // 填到 0ms（真机实测）。
     // 期间不轮询 ctl：Stop 最多延迟 ~3s 响应，可接受。
-    // 4s（而非 1.5s）：平板供给长期只有实时的 ~94-99%（pcap 实测 60s 窗
-    // PES 98.7%、WAV 93-95%），缓冲以 ~1-6%/s 净消耗——1.5s 预缓冲 + 6s
-    // 队列在 ~2min 处必然见底（真机 102s 处 2s 静音窗口）。4s + 6s ≈ 10s
-    // 可覆盖 3-5min 的整曲播放。4s 起播延迟对投送音箱场景可接受。
-    let prebuffer_target = 48_000 * 4 * 4; // 4s @48k 立体声 s16
+    // 1.5s（而非曾经的 4s）：4s 是「丢拍」根因（TsDecryptor 跨 RTP 帧不
+    // 解密加密前缀 → 实际供给只有 ~93%）时期的权宜之计；根因修复
+    // （be1b554）后供给恒 100%（真机 120s 速率 100.00%），1.5s 足以吸收
+    // WiFi 突发。起播延迟 = 预缓冲 + 接收端 START_FILL（≈2.25s，第三方
+    // 接收端常量不可改），压缩预缓冲是「起播延迟大」的最大杠杆。
+    let prebuffer_target = 288_000; // 1.5s @48k 立体声 s16（192000B/s × 1.5）
     let mut prebuffer_queue: std::collections::VecDeque<Vec<u8>> = Default::default();
     let mut prebuffering = prebuffer;
 
@@ -505,7 +506,7 @@ async fn run_native_classic(
                 let Some(chunk) = chunk else { break };
                 if prebuffering {
                     // 首块到达才开始预缓冲：media.rs 的组 deadline 门在首块前
-                    // 不供水，启动即填只会填到 0ms。上限 4s（供给慢就带
+                    // 不供水，启动即填只会填到 0ms。上限 1.5s（供给慢就带
                     // 已有存量直接开送，不做无限等待）。
                     prebuffering = false;
                     let mut buffered = chunk.len();
@@ -523,8 +524,9 @@ async fn run_native_classic(
                         }
                     }
                     log::info!(
-                        "classic RAOP 预缓冲 {}ms 后开始送流（目标 1500ms）",
-                        buffered * 1000 / (48_000 * 4)
+                        "classic RAOP 预缓冲 {}ms 后开始送流（目标 {}ms）",
+                        buffered * 1000 / (48_000 * 4),
+                        prebuffer_target * 1000 / (48_000 * 4)
                     );
                     continue;
                 }
