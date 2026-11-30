@@ -314,6 +314,11 @@ async fn handle_control(
                                     if let Err(e) = run_wfd(cfg, tx).await {
                                         log::warn!("MiPlay WFD 会话结束: {e}");
                                     }
+                                    // P13 兜底：媒体腿（TEARDOWN/断流）结束即释放会话信号。
+                                    // 控制腿是长连接，pad 停止投送不会断开它，若只依赖
+                                    // 控制腿退出时的 set_session(false)，WebUI 的
+                                    // nowPlaying/outputAlive 会一直显示上一首（真机复现）。
+                                    crate::web::set_session(false);
                                 });
                                 // S1-09：WFD 会话任务树登记，实例 stop 时可整树 abort。
                                 registry.register(&handle);
