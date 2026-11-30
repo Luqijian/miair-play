@@ -42,7 +42,7 @@
 
 ## 2. AirPlay 2（ap2std）— 距离「端到端出声」差最后一步
 
-- [ ] **AP2 端到端出声证据**：协议层全通（HAP 配对 / SETUP / eventPort / RECORD / PTP / ALAC）。**2026-11-30 用户指示删除了 iStoreOS 上的全部 shairport 测试接收端**（容器 sp-ap2b/sp-classic/sp-ap2c、镜像 mikebrady/shairport-sync:5.6.3 与 miair-shairport339、`/tmp/ap2audio`、`/tmp/nqptp-shared`、旧 pcap）——因此 AP2 与 classic 在服务器侧都失去了标准接收端，端到端验证载体只剩 Windows Shairport4w（AirPlay 1）。后续若要验证 AP2，需在某个有声卡的设备上重建 shairport-sync 接收端，或接受「协议层证据 + Windows AirPlay1 真声」作为当前验收线。
+- [ ] **AP2 端到端出声证据**：协议层全通（HAP 配对 / SETUP / eventPort / RECORD / PTP / ALAC）。**2026-11-30 用户指示删除了 部署主机上的全部 shairport 测试接收端**（容器 sp-ap2b/sp-classic/sp-ap2c、镜像 mikebrady/shairport-sync:5.6.3 与 miair-shairport339、`/tmp/ap2audio`、`/tmp/nqptp-shared`、旧 pcap）——因此 AP2 与 classic 在服务器侧都失去了标准接收端，端到端验证载体只剩 Windows Shairport4w（AirPlay 1）。后续若要验证 AP2，需在某个有声卡的设备上重建 shairport-sync 接收端，或接受「协议层证据 + Windows AirPlay1 真声」作为当前验收线。
   - 当时卡点备忘：接收端 `pipe` 后端落盘 PCM 恒 0B（`audio_pipe.c` 的 `play()` 未触发），候选 `general { disable_synchronization = "yes"; }`；miaird raw-socket PTP master 与同机 nqptp 争抢 319/320 端口。
   - Windows 侧没有可用的标准 AP2 接收端（已定案）：UxPlay 是 Legacy Protocol 镜像服务器（只认 RTSP/1.0，走 et=3 FairPlay）；Shairport4w 是 AirPlay 1；SteeBono/airplayreceiver 的 `/pair-setup` 非标准 HAP。
 - [ ] **多成员组 + 预缓冲交互未验证**：单成员跳过组 deadline 门、1.5s 预缓冲都只在单成员下测过；两台以上同时投（P13A+P13C）的起播对齐与同步误差需复测（设计目标见 `group.rs` `MAX_LEAD_US`）。
