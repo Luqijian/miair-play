@@ -8,7 +8,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -457,6 +457,43 @@ fn write_wav_header(file: &mut File, data_bytes: u32) -> std::io::Result<()> {
     file.flush()
 }
 
+/// 清理调试产物：只保留最新的 `keep` 个 PCM 捕获 WAV。
+///
+/// P13 真机教训（2026-11-30）：/tmp tmpfs 只有 1.9G，capture-*.wav 以
+/// ~176KB/s 累积，27 个文件就吃满整个 tmpfs → 后续所有会话在捕获头
+/// 写入时 ENOSPC 秒死（「很难建立连接」）。必须在每次会话启动时主动
+/// 收敛到有限数量。
+fn prune_old_captures(dir: &Path, keep: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut caps: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.starts_with("capture-") && n.ends_with(".wav"))
+                .unwrap_or(false)
+        })
+        .filter_map(|p| {
+            let meta = std::fs::metadata(&p).ok()?;
+            let modified = meta.modified().ok()?;
+            Some((modified, p))
+        })
+        .collect();
+    if caps.len() <= keep {
+        return;
+    }
+    caps.sort();
+    let to_remove = caps.len() - keep;
+    for (_, path) in caps.iter().take(to_remove) {
+        if std::fs::remove_file(path).is_ok() {
+            log::debug!("已清理旧 PCM 捕获: {}", path.display());
+        }
+    }
+}
+
 fn peak_of_pcm(chunk: &[u8]) -> i32 {
     let mut peak = 0i32;
     for pair in chunk.chunks_exact(2) {
@@ -524,10 +561,30 @@ impl FfmpegDecoder {
 
         let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
         let _ = std::fs::create_dir_all("/data");
+        // P13 真机教训（2026-11-30）：PCM 捕获是调试产物，/tmp tmpfs 只有
+        // 1.9G。反复投送会以 ~176KB/s 累积 capture-*.wav，塞满后新会话的
+        // 捕获头写入 ENOSPC → 媒体会话秒死（现象即「很难建立连接」，且
+        // 与音频链路无关）。①启动时清理旧捕获，只保留最新 5 个；
+        // ②捕获文件创建失败不再致命——置 None 走无捕获路径，音频照常。
+        prune_old_captures(Path::new("/data"), 5);
         let wav_path = PathBuf::from(format!("/data/capture-{epoch_ms}.wav"));
-        let mut wav = File::create(&wav_path).map_err(|e| format!("创建 WAV 失败: {e}"))?;
-        wav.write_all(&[0u8; 44]).map_err(|e| e.to_string())?;
-        log::info!("MiPlay PCM 捕获文件: {}", wav_path.display());
+        let mut wav: Option<File> = match File::create(&wav_path) {
+            Ok(mut f) => match f.write_all(&[0u8; 44]) {
+                Ok(()) => Some(f),
+                Err(e) => {
+                    log::warn!("PCM 捕获头写入失败（本次不落盘，音频不受影响）: {e}");
+                    let _ = std::fs::remove_file(&wav_path);
+                    None
+                }
+            },
+            Err(e) => {
+                log::warn!("PCM 捕获文件创建失败（本次不落盘，音频不受影响）: {e}");
+                None
+            }
+        };
+        if wav.is_some() {
+            log::info!("MiPlay PCM 捕获文件: {}", wav_path.display());
+        }
 
         // P4 音频输出：解码后的 48k PCM 通过 channel 交给纯 Rust AP2 发送任务
         // （进程内重采样 44.1k + 假 FairPlay 加密 + UDP）。未设置 MIAIR_AP2_TARGET
@@ -657,8 +714,12 @@ impl FfmpegDecoder {
                         }
                         // 「停止捕获」只影响落盘，音频转发不受影响
                         crate::web::note_pcm_activity();
-                        if crate::web::capture_enabled() && wav.write_all(chunk).is_ok() {
-                            data_bytes = data_bytes.saturating_add(n as u32);
+                        if crate::web::capture_enabled() {
+                            if let Some(f) = wav.as_mut() {
+                                if f.write_all(chunk).is_ok() {
+                                    data_bytes = data_bytes.saturating_add(n as u32);
+                                }
+                            }
                         }
                         // P13 多设备同步：首个音频块按组时间线截止时刻释放，
                         // 同组所有虚拟音箱因此从同一时刻开始播放。
@@ -721,7 +782,9 @@ impl FfmpegDecoder {
             }
             // drop sender → AP2 任务收到 EOF 后发 TEARDOWN 并收尾
             drop(ap2_tx.take());
-            let _ = write_wav_header(&mut wav, data_bytes);
+            if let Some(f) = wav.as_mut() {
+                let _ = write_wav_header(f, data_bytes);
+            }
             log::info!("MiPlay PCM 捕获收尾: {}B 音频数据", data_bytes);
         });
 
