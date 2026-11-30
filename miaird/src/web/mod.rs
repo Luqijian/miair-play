@@ -266,9 +266,18 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
     for c in &configs {
         let Some(spec) = &c.ap2_target else { continue };
         // `classic://` 走 AirPlay 1 / RAOP，其余按 AirPlay 2 直推。
+        // P13 真机回归修复（2026-11-30）：此前只剥 `classic://`/`ap2://`，
+        // `ap2std://`（P12 起的默认 AP2 写法）和 `auto://` 的 scheme 被留在
+        // host 里 → `ap2std://192.168.50.2` 永远匹配不上发现快照的
+        // `192.168.50.2` → AP2 目标在 WebUI 上恒离线、标签显示成 URL。
         let (mode, rest) = if let Some(rest) = spec.strip_prefix("classic://") {
             ("classic", rest)
         } else if let Some(rest) = spec.strip_prefix("ap2://") {
+            ("ap2", rest)
+        } else if let Some(rest) = spec.strip_prefix("ap2std://") {
+            ("ap2", rest)
+        } else if let Some(rest) = spec.strip_prefix("auto://") {
+            // 前端契约 `mode: "ap2" | "classic"`，auto 按直推一类展示
             ("ap2", rest)
         } else {
             ("ap2", spec.as_str())

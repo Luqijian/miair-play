@@ -235,6 +235,16 @@ pub async fn browse_all(window: Duration) -> Result<Vec<DiscoveredSpeaker>, Stri
                 candidate_ips.push(src.clone());
             }
         }
+        // 虚拟 IP 池地址（.250-.254）上的记录是本机 avahi 对别名的反射，
+        // 绝不是真实端点：只要还有非池候选就整体丢弃池候选（纯反射的
+        // 设备留给 airplay_browse 的池过滤剔除）。
+        {
+            let (base, count) = crate::devices::pool();
+            let pool = crate::devices::pool_addrs(&base, count);
+            if candidate_ips.iter().any(|ip| !pool.contains(ip)) {
+                candidate_ips.retain(|ip| !pool.contains(ip));
+            }
+        }
         let ip = candidate_ips.first().cloned().unwrap_or_default();
         // 身份键 = 实例名@IP（同 IP 双记录归并；同名不同 IP 不误并）
         let instance_key = format!("{name}@{ip}");
@@ -331,10 +341,20 @@ async fn browse_window(
             log::debug!("set_reuse_port 不可用（可能非 Linux），仅靠 reuse_address");
         }
     }
+    // P13 真机回归修复（2026-11-30）：此前浏览 socket 也绑 0.0.0.0:5353 并加入
+    // REUSEPORT 组。Linux 的 SO_REUSEPORT 对每个入站数据报只投递给组内**一个**
+    // socket（按四元组哈希），而同组还有 lyra 的实例监听与 mDNS 事件监听，
+    // 接收端对 5353 的应答几乎永远落在别的 socket 上 → 浏览窗口 0 条结果 →
+    // WebUI「Airplay 目标 0 个 / 全部离线」。
+    // 改为绑**临时端口**：RFC 6762 §6.7 要求应答发回「发起查询的端口」，
+    // 应答直接回到这个独占 socket，不再与任何 5353 监听竞争。
+    // 查询仍发往 5353（组播 + 可选单播）。
     socket
-        .bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 5353)).into())
-        .map_err(|e| format!("绑定 5353 失败: {e}"))?;
-    let _ = socket.join_multicast_v4(&MDNS_GROUP, &Ipv4Addr::UNSPECIFIED);
+        .bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into())
+        .map_err(|e| format!("绑定临时端口失败: {e}"))?;
+    if let Some(ip) = unicast_to {
+        let _ = socket.set_multicast_if_v4(&ip);
+    }
     socket.set_nonblocking(true).map_err(|e| e.to_string())?;
     let socket = UdpSocket::from_std(socket.into()).map_err(|e| e.to_string())?;
 
@@ -478,12 +498,18 @@ impl BrowseBook {
                             data[rdata + 2],
                             data[rdata + 3],
                         );
-                        // mDNS 应答者的 A 记录就是它自己的地址：只接受
-                        // A == 应答源。avahi 类守护在多接口/多 IP 上反射同一
-                        // 服务时（实测 shairport 在虚拟 IP 别名 .250-.254 上
-                        // 应答同一 IStoreOS），各接口的 A 互相覆盖会把一台
-                        // 音箱裂成多条映射——严格相等配合池过滤才能防住。
-                        if ip == src {
+                        // 保留应答包里**所有私网** A 记录作为候选（去重）。
+                        //
+                        // P13 真机回归修复（2026-11-30）：此前只接受 A == 应答源。
+                        // 但多网卡/mDNS 反射场景下应答源与真实可达地址经常不同：
+                        //   · 本机 avahi 把 shairport 服务反射到虚拟 IP 别名上，
+                        //     应答源是 .251，而服务器真实地址 .2 的 A 记录被丢弃；
+                        //   · Windows 接收端（Shairport4w）从另一网卡 192.168.0.100
+                        //     应答，投送地址 192.168.50.10 的 A 记录被丢弃。
+                        // 结果两者都探测不到 → 目标永远离线。一台音箱是否被
+                        // 「裂成多条」由候选去重 + 探测阶段择优选可达地址保证，
+                        // 不再靠 A == 源这条过严的规则。
+                        if is_private_lan(ip) {
                             let list = self.addrs.entry(owner).or_default();
                             if !list.contains(&ip) {
                                 list.push(ip);

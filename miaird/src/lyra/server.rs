@@ -126,17 +126,29 @@ impl LyraMptServer {
             kcp_socks.insert(*kcp_port, tokio_sock.clone());
         }
 
-        // 查询监听：通配 5353 + 组播成员 + REUSEPORT（与 avahi 共存）
+        // 查询监听 + 组播成员 + REUSEPORT（与 avahi 共存）。
+        //
+        // P13 真机回归修复（2026-11-30）：此前绑 `0.0.0.0:5353`。Linux 的
+        // SO_REUSEPORT 把每个入站 UDP 数据报只投递给**同组一个** socket——
+        // 3 个实例的通配 rx + 发现浏览 socket + mDNS 事件监听共 7 个
+        // 通配 5353 socket 竞争同一份数据报，结果是：
+        //   ① 发现浏览 socket 几乎收不到应答 → `browse entry` 0 条 →
+        //     WebUI「Airplay 目标 0 个 / 全部离线」、设备页空白；
+        //   ② 每个 rx 都收到所有实例的查询，3 个实例互相应答对方的
+        //     单播查询（同一查询被处理 3 次，应答流量 ×3）。
+        // 改为绑**本实例虚拟 IP:5353**：单播到该 IP 的查询由内核按
+        // 「绑定地址优先于通配」精确送达本实例；组播查询每个实例各自
+        // 以自己的身份应答一次。通配 5353 从此只留给发现层。
+        let virtual_ip: Ipv4Addr = identity.address.parse()?;
         let rx = udp_socket_reuse()?;
         #[cfg(unix)]
         rx.set_reuse_port(true)?;
-        rx.bind(&"0.0.0.0:5353".parse::<std::net::SocketAddr>()?.into())?;
-        let virtual_ip: Ipv4Addr = identity.address.parse()?;
+        rx.bind(&format!("{}:5353", identity.address).parse::<std::net::SocketAddr>()?.into())?;
         rx.join_multicast_v4(&MDNS_GROUP, &virtual_ip)?;
         rx.set_nonblocking(true)?;
         let dns_rx = Arc::new(UdpSocket::from_std(rx.into())?);
 
-        // 发送 socket：绑虚拟 IP:5353，保证响应源 IP == A 记录 IP
+        // 发送 socket：同样绑虚拟 IP:5353，保证响应源 IP == A 记录 IP
         let tx = udp_socket_reuse()?;
         #[cfg(unix)]
         tx.set_reuse_port(true)?;
