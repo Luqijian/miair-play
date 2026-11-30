@@ -41,3 +41,4 @@ dbg.xml
 # 工具本地目录
 .workbuddy/
 .zcode/
+.handoff/
