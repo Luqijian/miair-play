@@ -84,10 +84,14 @@ export default function Overview({ onNavigate }: { onNavigate?: (page: "diagnost
         </div>
         <div className="mt-3 flex items-center gap-3">
           <Volume2 className="h-4 w-4 text-zinc-400" />
+          {/* 音量取手机 SetVolume 上报的真实值；会话未上报时显示 "—"
+              （此前硬编码 80% 是假数据）。 */}
           <div className="flex-1">
-            <ProgressBar value={0.8} />
+            {nowPlaying.volume != null ? <ProgressBar value={nowPlaying.volume / 100} /> : null}
           </div>
-          <span className="text-xs text-zinc-400">80%</span>
+          <span className="text-xs text-zinc-400">
+            {nowPlaying.volume != null ? `${nowPlaying.volume}%` : "—"}
+          </span>
         </div>
       </Card>
 

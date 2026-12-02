@@ -79,6 +79,11 @@ pub fn clear() {
     if let Ok(mut guard) = last_source().lock() {
         guard.clear();
     }
+    // 指纹一并归零：清空后手机重推同一封面必须重新发布（version 从 1 再计），
+    // 否则指纹仍命中会跳过、WebUI/接收端拿不到新封面。
+    if let Ok(mut guard) = art_checksum().lock() {
+        *guard = 0;
+    }
     publish_version(0);
 }
 
@@ -137,27 +142,55 @@ pub fn submit_bytes(bytes: Vec<u8>) {
         log::debug!("mArt 字节不是已识别的图片格式（{}B），忽略", bytes.len());
         return;
     }
-    // 先转码再算校验和：存储的是 JPEG，手机反复推同一 WebP 时按 JPEG 校验和去重
-    let (bytes, mime) = to_jpeg(bytes, &mime);
-    let checksum: u64 = bytes.iter().fold(0xcbf29ce484222325u64, |acc, b| {
-        (acc ^ (*b as u64)).wrapping_mul(0x100000001b3)
-    });
+    // 去重指纹取自「原始输入的稳定内容」而非转码后的 JPEG：真机观测（2026-12-02）
+    // 手机每 ~4s 重推同一封面时 WebP 字节本身就有差异（不同编码实例），转码出的
+    // JPEG 也随之不同，旧的 JPEG 校验和永远不命中 → 每 4s 白转码一次。WebP 先
+    // 解码成像素缓冲再取指纹，同图不同码也能命中。
+    let fingerprint = artwork_fingerprint(&bytes, &mime);
     if let Ok(guard) = art_checksum().lock() {
-        if *guard == checksum {
+        if *guard == fingerprint {
             return;
         }
     }
+    let (bytes, mime) = to_jpeg(bytes, &mime);
     let version = version() + 1;
     if let Ok(mut guard) = current_slot().lock() {
         *guard = Some(Artwork { bytes: bytes.clone(), mime: mime.clone(), version });
     }
     if let Ok(mut guard) = art_checksum().lock() {
-        *guard = checksum;
+        *guard = fingerprint;
     }
     publish_version(version);
     persist(&bytes, &mime);
     log::info!("封面已获取: 内嵌位图 ({}KB, {})", bytes.len() / 1024, mime);
     crate::web::emit("info", "封面已更新", &format!("{}KB", bytes.len() / 1024));
+}
+
+/// 封面去重指纹：JPEG/其他格式按原始字节；WebP 解码后按像素缓冲（同一图像
+/// 的不同 WebP 编码也能命中，见 `submit_bytes` 内注释）。解码失败回落字节指纹。
+fn artwork_fingerprint(bytes: &[u8], mime: &str) -> u64 {
+    let fold = |data: &[u8]| {
+        data.iter().fold(0xcbf29ce484222325u64, |acc, b| {
+            (acc ^ (*b as u64)).wrapping_mul(0x100000001b3)
+        })
+    };
+    if mime == "image/webp" {
+        if let Some((_, _, _, pixels)) = decode_webp(bytes) {
+            return fold(&pixels);
+        }
+    }
+    fold(bytes)
+}
+
+/// 解码 WebP 为像素缓冲；失败/超限返回 None（调用方保留原图）。
+fn decode_webp(bytes: &[u8]) -> Option<(u32, u32, usize, Vec<u8>)> {
+    let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).ok()?;
+    let (w, h) = dec.dimensions();
+    // 无 alpha 的 WebP 输出 3B/像素（RGB），有 alpha 为 4B
+    let bpp = if dec.has_alpha() { 4 } else { 3 };
+    let mut buf = vec![0u8; w as usize * h as usize * bpp];
+    dec.read_image(&mut buf).ok()?;
+    Some((w, h, bpp, buf))
 }
 
 /// 非 JPEG 封面统一转码为 JPEG。classic RAOP 接收端（AirConnect raop_server.c）只
@@ -172,18 +205,10 @@ fn to_jpeg(bytes: Vec<u8>, mime: &str) -> (Vec<u8>, String) {
     if !is_webp {
         return (bytes, mime.to_string());
     }
-    let decode = image_webp::WebPDecoder::new(std::io::Cursor::new(&bytes[..])).and_then(|mut dec| {
-        let (w, h) = dec.dimensions();
-        // 无 alpha 的 WebP 输出 3B/像素（RGB），有 alpha 为 4B
-        let bpp = if dec.has_alpha() { 4 } else { 3 };
-        let mut buf = vec![0u8; w as usize * h as usize * bpp];
-        dec.read_image(&mut buf)?;
-        Ok((w, h, bpp, buf))
-    });
-    let (w, h, bpp, pixels) = match decode {
-        Ok(v) => v,
-        Err(e) => {
-            log::warn!("封面 WebP 解码失败，保留原图: {e}");
+    let (w, h, bpp, pixels) = match decode_webp(&bytes) {
+        Some(v) => v,
+        None => {
+            log::warn!("封面 WebP 解码失败，保留原图");
             return (bytes, mime.to_string());
         }
     };

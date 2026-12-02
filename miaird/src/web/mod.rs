@@ -17,8 +17,8 @@ mod state;
 pub use state::{
     capture_enabled, init, media_info, note_output_activity, note_pcm_activity, push_log,
     report_peak, saved_settings, saved_string, saved_u16, set_capture_enabled, set_media_info,
-    set_media_position, set_output_active, set_session, state, emit, InstanceConfig, MediaInfo,
-    AppState, OutputGuard, WebLogger,
+    set_media_position, set_output_active, set_session, set_volume_percent, state, emit,
+    volume_percent, InstanceConfig, MediaInfo, AppState, OutputGuard, WebLogger,
 };
 
 use std::convert::Infallible;
@@ -396,6 +396,8 @@ async fn dashboard(State(app): State<Arc<AppState>>) -> Json<Value> {
         "bitrateKbps": Value::Null,
         "since": clock(),
         "sourceName": media.as_ref().map(|m| m.source_name.clone()).unwrap_or_default(),
+        // 手机 SetVolume 上报的真实音量；未上报时为 null（前端显示 "—"，不再硬编码 80%）。
+        "volume": crate::web::state::volume_percent().map(Value::from).unwrap_or(Value::Null),
         "coverUrl": cover_url,
     });
 

@@ -95,6 +95,7 @@ export const nowPlaying = {
   progress: 0.426,
   bitrateKbps: 256,
   since: "13:02:33",
+  volume: 64,
 };
 
 export const activity: ActivityEvent[] = [

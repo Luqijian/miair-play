@@ -30,6 +30,11 @@ export type NowPlaying = {
   coverUrl?: string;
   /** 手机上报的发送设备名（如「横塘的 Mi 10 Pro」）。 */
   sourceName?: string;
+  /**
+   * 手机最近一次 SetVolume 的音量（0–100）。
+   * 会话从未上报时后端返回 null——前端显示 "—"，绝不显示假数据。
+   */
+  volume: number | null;
 };
 
 /** 局域网里发现的一台 AirPlay/RAOP 音箱。 */
@@ -117,6 +122,7 @@ const EMPTY: Dashboard = {
     since: "",
     coverUrl: "",
     sourceName: "",
+    volume: null,
   },
   activity: [],
   logs: [],

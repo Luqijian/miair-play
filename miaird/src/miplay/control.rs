@@ -463,6 +463,8 @@ impl LegacyReceiverSession {
         self.volume = volume;
         // 同步到本实例输出任务（SET_PARAMETER volume），手机音量键控制对应音箱。
         self.output_ctl.set_volume(volume);
+        // 供 WebUI nowPlaying.volume 显示真实值（替代前端硬编码的 80% 假音量条）。
+        crate::web::set_volume_percent(volume);
         log::info!("MiPlay SetVolume: {volume}%");
         self.ack(Command::SetVolumeAck, frame.sequence, b"")
     }

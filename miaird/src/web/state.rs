@@ -63,6 +63,9 @@ pub struct AppState {
     pub started_at: Instant,
     pub(crate) bus: EventBus,
     pub(crate) media_info: Mutex<Option<MediaInfo>>,
+    /// 手机最近一次 SetVolume 上报的音量（0–100）；`VOLUME_UNSET` = 会话尚未上报，
+    /// WebUI 显示 "—" 而非假数据。会话断开不清零——重连后手机会重新上报。
+    pub(crate) volume_pct: std::sync::atomic::AtomicU32,
     /// P13 修复（手机 MiPlay 会话闪断）：会话结束后元数据的宽限截止时刻。
     /// 手机偶发 TEARDOWN→数秒级到数十秒级重连（真机观测最长 31s），若会话
     /// 一结束就立刻清空元数据，WebUI 时间线会「消失又出现」。改为延迟
@@ -83,6 +86,7 @@ pub fn init(configs: Vec<InstanceConfig>, web_dir: PathBuf) -> Arc<AppState> {
         started_at: Instant::now(),
         bus: EventBus::new(),
         media_info: Mutex::new(None),
+        volume_pct: std::sync::atomic::AtomicU32::new(VOLUME_UNSET),
         media_grace: Mutex::new(None),
     });
     let _ = STATE.set(app.clone());
@@ -235,6 +239,25 @@ pub fn set_media_position(secs: u64) {
             }
         }
     }
+}
+
+/// 手机 SetVolume 上报的音量水位标记：`VOLUME_UNSET` = 本会话尚未上报。
+pub(crate) const VOLUME_UNSET: u32 = u32::MAX;
+
+/// 记录手机音量（`control.rs::set_volume` 调用），供 WebUI 显示真实值。
+pub fn set_volume_percent(pct: u32) {
+    if let Some(app) = state() {
+        app.volume_pct
+            .store(pct.min(100), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 当前音量；会话从未上报过则返回 None（前端显示 "—"）。
+pub fn volume_percent() -> Option<u32> {
+    let v = state()
+        .map(|app| app.volume_pct.load(std::sync::atomic::Ordering::Relaxed))
+        .unwrap_or(VOLUME_UNSET);
+    (v != VOLUME_UNSET).then_some(v)
 }
 
 /// 读取当前歌单元数据快照（无则返回 None）。
