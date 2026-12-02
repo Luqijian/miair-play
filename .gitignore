@@ -45,3 +45,6 @@ dbg.xml
 .workbuddy/
 .zcode/
 miaird/target-test/
+
+# 历史研究遗留的本地 checkout（gitlink 已移除，公开仓库不再引用）
+vendor/castfabric/
